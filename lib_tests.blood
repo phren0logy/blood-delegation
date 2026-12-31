@@ -487,3 +487,60 @@ test "caller handoff rejects incomplete dispatch records" {
     }
     assert restore_mix(.Some(saved), true).is_some()
 }
+
+@derive(Eq)
+priv enum CompletionRecovery {
+    WaitForReceipt
+    Review
+    Recorded(Outcome)
+    Superseded(str)
+}
+
+// The caller has reopened the authoritative history for this work.
+priv fn recover_completion(state: State, delivery: Event, saved: Option<Receipt>) -> CompletionRecovery {
+    if saved.is_none() { return .WaitForReceipt }
+    let replay = decide(state, delivery, 30, saved)
+    if replay.mode != .Replay || replay.decision != .Accepted { return .Review }
+    let .Some(report) = replay.report else { return .Review }
+    let .Some(outcome) = state.outcome else { return .Review }
+    if state.phase != .Finished || outcome != report.outcome { return .Review }
+    if state.superseded_by is .Some(key) { return .Superseded(key.clone()) }
+    .Recorded(outcome.clone())
+}
+
+test "caller completion recovery distinguishes a recorded outcome from current work" {
+    for outcome in [Outcome.Deliverable("mix-a"), Outcome.Failure("track-silent")] {
+        let delivery = event("finish", .Finish(Report { outcome: outcome.clone(), ..report() }))
+        // The caller delivered the dispatch before receiving this report.
+        let completion = decide(dispatched(), delivery, 21, .None)
+        assert completion.mode == .Fresh && completion.decision == .Accepted
+        assert completion.action == .SaveOutcome
+        let saved = Receipt { event: delivery.clone(), decision: completion.decision }
+        assert recover_completion(completion.state, delivery, .Some(saved.clone())) == .Recorded(outcome.clone())
+
+        // A revision can arrive before the caller recovers the lost acknowledgement.
+        let revision = event("revise", .Supersede { replacement_key: "studio/loop-b" })
+        let revised = decide(completion.state, revision, 22, .None)
+        assert revised.decision == .Superseded && revised.action == .None
+        assert status(revised.state, request()) == .Some(Phase.Finished)
+        assert revised.state.outcome == .Some(outcome.clone())
+        let replay = decide(revised.state, delivery, 30, .Some(saved.clone()))
+        assert replay.mode == .Replay && replay.decision == .Accepted && replay.action == .None
+        assert replay.state == revised.state && replay.report == completion.report
+        assert recover_completion(revised.state, delivery, .Some(saved)) == .Superseded("studio/loop-b")
+    }
+}
+
+test "caller completion recovery waits for a receipt and refuses inconsistent records" {
+    let current = dispatched()
+    let delivery = event("finish", .Finish(report()))
+    let completion = decide(current, delivery, 21, .None)
+    let saved = Receipt { event: delivery.clone(), decision: completion.decision }
+    assert recover_completion(completion.state, delivery, .None) == .WaitForReceipt
+
+    let changed = event("finish", .Finish(Report { evidence: "tag|changed|009", ..report() }))
+    assert recover_completion(completion.state, changed, .Some(saved.clone())) == .Review
+    assert recover_completion(current, delivery, .Some(saved.clone())) == .Review
+    let inconsistent = State { outcome: .Some(Outcome.Failure("mix-a")), ..completion.state }
+    assert recover_completion(inconsistent, delivery, .Some(saved)) == .Review
+}

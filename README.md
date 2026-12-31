@@ -132,6 +132,30 @@ At tick 30 the work still reads Confirmed. Each replay returns its saved
 decision without emitting another action. The pending `Send` remains on
 record, but its cutoff has passed and the caller must not send it.
 
+### Recover a lost completion acknowledgment
+
+Retry the exact `Finish` event under its original ID with the same
+coordinator. A replay of `Accepted` confirms that the coordinator already
+accepted that report. Its action is `None`. Use the original transaction
+and its recorded actions to reconcile delivery. If the receipt inventory
+is incomplete, wait for the coordinator to recover it. Once the
+coordinator establishes that the event ID is absent, it can process the
+same event through the normal decision path.
+
+Read the current state for the exact request before offering a result
+for collection. An accepted report should agree with the outcome on the
+finished work. Send conflicting records for review. Check `superseded_by`
+even if the phase still reads `Finished`. A replacement key means the
+outcome belongs to the previous work. Keep its acceptance as history and
+look up the replacement under its own request. A current `Deliverable`
+can proceed to access and revision checks for collection. A current
+`Failure` ends the lookup without a file to collect.
+
+Run `blood test -k "caller completion recovery" --engine vm` for the
+in-memory example. It recovers both outcome variants after the reply is
+lost, including when a revision arrives before recovery. It also checks
+that missing or inconsistent evidence cannot release a result.
+
 These in-memory examples use one implementation. They exercise caller
 recovery without testing durable storage, atomic commits or exactly-once
 delivery.
