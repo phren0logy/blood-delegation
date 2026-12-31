@@ -22,6 +22,7 @@ priv struct Confirmation {
     pending: Vec<str>
 }
 
+@derive(Eq)
 priv struct Reopened {
     current: State
     history: Vec<Receipt>
@@ -33,6 +34,9 @@ priv fn reopen_confirmation(request: Request, inventory_complete: bool, text: st
     if !inventory_complete { return .None }
     let .Some(saved) = (try std.json.decode<Confirmation>(text)).ok() else { return .None }
     let original = Request { key: saved.key.clone(), binding: saved.binding.clone(), cutoff: saved.cutoff }
+    if original.key.is_empty() || original.binding.is_empty() || original.cutoff == 0 {
+        return .None
+    }
     if original != request || saved.phase != "Confirmed" || saved.pending != ["CommitPlan"] {
         return .None
     }
