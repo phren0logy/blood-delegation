@@ -49,3 +49,19 @@ evidence independently of event IDs. This package does no accounting.
 See [the executable examples](lib_tests.blood) for a two-clip mix, lost
 confirmation, exact replay and competing delivery orders. Run `blood check`,
 `blood test` and `blood lint` in this directory.
+
+## Recovering a lost reply
+
+Run `blood test -k "caller handoff" --engine vm` for the two-clip example.
+The caller saves the confirmation but loses the reply before delivering
+`CommitPlan`. It rebuilds the state from the saved request and phase.
+At this point there has been no assignment or outcome.
+
+The example expects two specific receipts and one outstanding action.
+It refuses a missing handoff, a changed binding or incomplete or inconsistent
+records. A repeated submission reads Confirmed. Replaying Create returns
+Pending and replaying Ready returns Confirmed, even after the cutoff.
+Neither replay adds an action. The original commitment remains pending.
+
+This in-memory exercise uses one implementation. It tests caller behavior
+without testing durable storage, atomic commits or delivery.
