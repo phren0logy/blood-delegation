@@ -1,0 +1,166 @@
+namespace delegation
+
+priv fn request() -> Request {
+    Request { key: "studio/loop", binding: "mix/1:left@tone,right@tone", cutoff: 20 }
+}
+
+priv fn facts(held: bool) -> Inputs {
+    Inputs { verified: true, held, plan_ready: true }
+}
+
+priv fn event(id: str, command: Command) -> Event {
+    Event { id: id.clone(), request: request(), authorized: true, command: command.clone() }
+}
+
+priv fn run(s: State, id: str, cmd: Command, now: u64, expected: Decision) -> State {
+    let e = event(id, cmd)
+    let step = decide(s, e, now, .None)
+    assert step.mode == .Fresh
+    assert step.decision == expected
+    let saved = Receipt { event: e.clone(), decision: step.decision }
+    let replay = decide(step.state, e, 30, .Some(saved.clone()))
+    assert replay.mode == .Replay && replay.decision == expected
+    assert replay.state == step.state && replay.action == .None
+    e.command = if cmd is .Cancel { Command.Decline } else { Command.Cancel }
+    let conflict = decide(step.state, e, 30, .Some(saved))
+    assert conflict.mode == .Conflict && conflict.decision == .Conflict
+    assert conflict.state == step.state && conflict.action == .None
+    step.state
+}
+
+test "lost confirmation and historical creation" {
+    let original = request()
+    let creation = event("start", .Create(facts(false)))
+    let pending = decide(begin(original), creation, 0, .None)
+    assert pending.decision == .Pending && pending.action == .None
+    let ready = event("secure", .Ready(facts(true)))
+    let confirmed = decide(pending.state, ready, 1, .None)
+    assert confirmed.decision == .Confirmed && confirmed.action == .CommitPlan
+    let recovered = confirmed.state.clone()
+    for i in 0..2 {
+        assert status(recovered, original) == .Some(Phase.Confirmed)
+    }
+    let saved = Receipt { event: creation.clone(), decision: pending.decision }
+    let replay = decide(recovered, creation, 2, .Some(saved))
+    assert replay.mode == .Replay && replay.decision == .Pending
+    assert replay.state == recovered && replay.action == .None
+    assert run(recovered, "again", .Ready(facts(true)), 3, .OutOfOrder) == recovered
+    let swapped = request()
+    swapped.binding = "mix/1:right@tone,left@tone"
+    assert status(recovered, swapped).is_none()
+    ready.request = swapped
+    let conflict = decide(recovered, ready, 3, .None)
+    assert conflict.decision == .Conflict && conflict.state == recovered
+}
+
+priv fn offer(cutoff: u64) -> Command {
+    .Offer { worker: "speaker", cutoff, overlap_safe: true }
+}
+
+priv fn claim(number: u64) -> Claim {
+    Claim { number, worker: "speaker" }
+}
+
+priv fn dispatched() -> State {
+    let s = run(begin(request()), "start", .Create(facts(true)), 0, .Confirmed)
+    s = run(s, "first", offer(10), 0, .Offered)
+    s = run(s, "pass", .Pass(claim(1)), 1, .Passed)
+    s = run(s, "second", offer(10), 1, .Offered)
+    s = run(s, "claim", .ClaimOffer(claim(2)), 2, .Claimed)
+    run(s, "send", .Dispatch(claim(2)), 8, .Dispatched)
+}
+
+priv fn report() -> Report {
+    Report { id: "take", claimant: claim(2), outcome: "mix-a", verified: true, evidence: "tag|unmodified|007" }
+}
+
+test "assignment cutoff permits completion only once" {
+    let s = dispatched()
+    assert run(s, "retry", .Dispatch(claim(2)), 10, .Expired) == s
+    let done = run(s, "result", .Finish(report()), 10, .Accepted)
+    assert done.outcome == .Some("mix-a")
+    assert run(done, "duplicate", .Finish(report()), 11, .Duplicate) == done
+    let other = report()
+    other.outcome = "mix-b"
+    assert run(done, "other", .Finish(other), 12, .Review) == done
+}
+
+test "same worker replacement before and after assignment cutoff" {
+    let s = dispatched()
+    let ticks: Vec<u64> = [9, 11]
+    for tick in ticks {
+        let next = run(s, "third", offer(20), tick, .Offered)
+        assert run(next, "late", .Finish(report()), tick + 1, .WrongClaim) == next
+        let claimed = run(next, "claim3", .ClaimOffer(claim(3)), tick + 1, .Claimed)
+        let sent = run(claimed, "dispatch3", .Dispatch(claim(3)), tick + 2, .Dispatched)
+        assert run(sent, "stale", .Finish(report()), tick + 3, .WrongClaim) == sent
+    }
+}
+
+test "work cutoff preserves prior dispatch" {
+    let s = dispatched()
+    assert run(s, "third", offer(20), 20, .Expired) == s
+    let done = run(s, "late", .Finish(report()), 21, .Accepted)
+    assert done.phase == .Finished
+}
+
+test "cancel before delivery keeps both evidence envelopes" {
+    let s = run(dispatched(), "cancel", .Cancel, 9, .Cancelled)
+    for tick in 10..=11 {
+        let e = event("delivery-$tick", .Finish(report()))
+        let step = decide(s, e, tick, .None)
+        assert step.mode == .Fresh && step.decision == .Closed
+        assert step.report == .Some(report())
+        assert step.action == .None && step.state == s && s.outcome.is_none()
+        assert run(s, e.id, e.command, tick, .Closed) == s
+    }
+}
+
+test "cancel after completion preserves outcome" {
+    let done = run(dispatched(), "result", .Finish(report()), 9, .Accepted)
+    assert run(done, "cancel", .Cancel, 10, .Closed) == done
+    assert done.outcome == .Some("mix-a")
+}
+
+test "missing facts wait and a final decline cannot advance" {
+    let missing = Inputs { verified: false, held: true, plan_ready: true }
+    let s = run(begin(request()), "start", .Create(missing), 0, .Pending)
+    let no_plan = Inputs { verified: true, held: true, plan_ready: false }
+    assert run(s, "hold", .Ready(no_plan), 1, .Pending) == s
+    let closed = run(s, "decline", .Decline, 2, .Declined)
+    assert run(closed, "late", .Ready(facts(true)), 3, .Closed) == closed
+}
+
+test "claim and dispatch require current authority and live intervals" {
+    let s = run(begin(request()), "start", .Create(facts(true)), 0, .Confirmed)
+    s = run(s, "first", offer(10), 1, .Offered)
+    assert run(s, "early", .Dispatch(claim(1)), 2, .OutOfOrder) == s
+    assert run(s, "late", .ClaimOffer(claim(1)), 10, .Expired) == s
+    let claimed = run(s, "claim", .ClaimOffer(claim(1)), 9, .Claimed)
+    assert run(claimed, "late-send", .Dispatch(claim(1)), 10, .Expired) == claimed
+    let blocked = event("blocked", .Dispatch(claim(1)))
+    blocked.authorized = false
+    let denied = decide(claimed, blocked, 9, .None)
+    assert denied.decision == .Unauthorized && denied.state == claimed
+    let sent = dispatched()
+    let unsafe_offer = Command.Offer { worker: "other", cutoff: 20, overlap_safe: false }
+    assert run(sent, "unsafe", unsafe_offer, 9, .UnsafeOverlap) == sent
+}
+
+test "changed report evidence conflicts under a saved ID" {
+    let s = dispatched()
+    let r = report()
+    r.verified = false
+    assert run(s, "invalid", .Finish(r), 9, .Unverified) == s
+    r = report()
+    r.claimant.worker = "other"
+    assert run(s, "wrong", .Finish(r), 9, .WrongClaim) == s
+    let e = event("result", .Finish(report()))
+    let done = decide(s, e, 9, .None)
+    let saved = Receipt { event: e, decision: done.decision }
+    r = report()
+    r.evidence = "altered"
+    let conflict = decide(done.state, event("result", .Finish(r.clone())), 10, .Some(saved))
+    assert conflict.mode == .Conflict && conflict.state == done.state
+    assert conflict.report == .Some(r) && conflict.action == .None
+}

@@ -1,1 +1,197 @@
 namespace delegation
+
+/// Exact caller encoding, including the ordered manifest and coordinator.
+@derive(Eq)
+pub struct Request { key: str, binding: str, cutoff: u64 }
+
+@derive(Copy, Eq)
+pub enum Phase { New, Pending, Confirmed, Declined, Cancelled, Finished }
+
+@derive(Copy, Eq)
+pub enum Stage { Offered, Declined, Claimed, Dispatched }
+
+@derive(Eq)
+pub struct Assignment { number: u64, worker: str, cutoff: u64, stage: Stage }
+
+@derive(Eq)
+pub struct State {
+    request: Request
+    phase: Phase
+    assignment: Option<Assignment>
+    outcome: Option<str>
+}
+
+/// Only for a key whose absence the caller has established.
+pub fn begin(request: Request) -> State {
+    State { request: request.clone(), phase: .New, assignment: .None, outcome: .None }
+}
+
+/// A mismatched submission has no status and must be treated as a conflict.
+pub fn status(state: State, request: Request) -> Option<Phase> {
+    if state.request != request { return .None }
+    .Some(state.phase)
+}
+
+@derive(Copy, Eq)
+pub struct Inputs { verified: bool, held: bool, plan_ready: bool }
+
+@derive(Eq)
+pub struct Claim { number: u64, worker: str }
+
+@derive(Eq)
+pub struct Report {
+    id: str
+    claimant: Claim
+    outcome: str
+    verified: bool
+    evidence: str
+}
+
+@derive(Eq)
+pub enum Command {
+    Create(Inputs)
+    Ready(Inputs)
+    Decline
+    Offer { worker: str, cutoff: u64, overlap_safe: bool }
+    Pass(Claim)
+    ClaimOffer(Claim)
+    Dispatch(Claim)
+    Cancel
+    Finish(Report)
+}
+
+@derive(Eq)
+pub struct Event { id: str, request: Request, authorized: bool, command: Command }
+
+@derive(Copy, Eq)
+pub enum Decision {
+    Pending, Confirmed, Declined, Offered, Passed, Claimed, Dispatched,
+    Cancelled, Accepted, Duplicate, Review, Conflict, Unauthorized,
+    Closed, OutOfOrder, Expired, UnsafeOverlap, WrongClaim, Unverified
+}
+
+@derive(Eq)
+pub struct Receipt { event: Event, decision: Decision }
+
+@derive(Copy, Eq)
+pub enum Action { None, CommitPlan, Send, Stop, SaveOutcome }
+
+@derive(Copy, Eq)
+pub enum Mode { Fresh, Replay, Conflict }
+
+pub struct Step {
+    state: State
+    decision: Decision
+    mode: Mode
+    action: Action
+    report: Option<Report>
+}
+
+/// Supply the saved receipt for this event ID, or None on confirmed absence.
+pub fn decide(state: State, event: Event, now: u64, saved: Option<Receipt>) -> Step {
+    let report: Option<Report> = if event.command is .Finish(r) { .Some(r.clone()) } else { .None }
+    let step = Step {
+        state: state.clone(), decision: .Conflict, mode: .Conflict, action: .None, report
+    }
+    if state.request != event.request { return step }
+    if saved is .Some(old) {
+        if old.event == event {
+            step.mode = .Replay
+            step.decision = old.decision
+        }
+        return step
+    }
+    step.mode = .Fresh
+    step.decision = advance(mut step.state, event, now)
+    step.action = match step.decision {
+        .Confirmed => .CommitPlan,
+        .Dispatched => .Send,
+        .Cancelled => .Stop,
+        .Accepted => .SaveOutcome,
+        _ => .None,
+    }
+    step
+}
+
+priv fn advance(mut state: State, event: Event, now: u64) -> Decision {
+    if !event.authorized { return .Unauthorized }
+    if event.command is .Finish(r) { return finish(mut state, r) }
+    if state.phase == .Finished || state.phase == .Cancelled || state.phase == .Declined {
+        return .Closed
+    }
+    if event.command is .Cancel {
+        if state.phase == .New { return .OutOfOrder }
+        state.phase = .Cancelled
+        return .Cancelled
+    }
+    if now >= state.request.cutoff { return .Expired }
+    match event.command {
+        .Create(facts) => {
+            if state.phase != .New { return .OutOfOrder }
+            readiness(mut state, facts)
+        },
+        .Ready(facts) => {
+            if state.phase != .Pending { return .OutOfOrder }
+            readiness(mut state, facts)
+        },
+        .Decline => {
+            if state.phase != .Pending { return .OutOfOrder }
+            state.phase = .Declined
+            .Declined
+        },
+        .Offer { worker, cutoff, overlap_safe } => {
+            if state.phase != .Confirmed { return .OutOfOrder }
+            if cutoff <= now || cutoff > state.request.cutoff { return .Expired }
+            let number: u64 = 1
+            if state.assignment is .Some(old) {
+                if old.stage == .Dispatched && !overlap_safe { return .UnsafeOverlap }
+                if old.number == std.u64.MAX { return .OutOfOrder }
+                number = old.number + 1
+            }
+            state.assignment = .Some(Assignment { number, worker: worker.clone(), cutoff, stage: .Offered })
+            .Offered
+        },
+        .Pass(c) => change(mut state, c, now, .Offered, .Declined, .Passed),
+        .ClaimOffer(c) => change(mut state, c, now, .Offered, .Claimed, .Claimed),
+        .Dispatch(c) => change(mut state, c, now, .Claimed, .Dispatched, .Dispatched),
+        _ => .OutOfOrder,
+    }
+}
+
+priv fn readiness(mut state: State, facts: Inputs) -> Decision {
+    if facts.verified && facts.held && facts.plan_ready {
+        state.phase = .Confirmed
+        return .Confirmed
+    }
+    state.phase = .Pending
+    .Pending
+}
+
+priv fn matches(a: Assignment, c: Claim) -> bool {
+    a.worker == c.worker && a.number == c.number
+}
+
+priv fn change(mut state: State, c: Claim, now: u64, from_stage: Stage, next: Stage, reply: Decision) -> Decision {
+    let .Some(a) = state.assignment.clone() else { return .OutOfOrder }
+    if !matches(a, c) { return .WrongClaim }
+    if now >= a.cutoff { return .Expired }
+    if a.stage != from_stage { return .OutOfOrder }
+    a.stage = next
+    state.assignment = .Some(a)
+    reply
+}
+
+priv fn finish(mut state: State, r: Report) -> Decision {
+    if state.phase == .Cancelled || state.phase == .Declined { return .Closed }
+    let .Some(a) = state.assignment else { return .OutOfOrder }
+    if !matches(a, r.claimant) { return .WrongClaim }
+    if a.stage != .Dispatched { return .OutOfOrder }
+    if !r.verified { return .Unverified }
+    if state.outcome is .Some(prior) {
+        if prior == r.outcome { return .Duplicate }
+        return .Review
+    }
+    state.phase = .Finished
+    state.outcome = .Some(r.outcome.clone())
+    .Accepted
+}
