@@ -1,9 +1,15 @@
 # Working on Delegation
 
-Use a branch and one checkout per writer. In `.` run `blood --version`.
-Read the matching installed release's `share/skill/SKILL.md` after checking
-its `.version`. Use the active compiler's guides if it is missing. Leave
-toolchain upgrades to the coordinator. Read the [local skill](.agents/skills/delegation/SKILL.md).
+Use a branch and one checkout per writer. In `.` run `blood --version`
+and verify the exact `package.blood` pin. Never set `BLOOD_TOOLCHAIN`
+or change the global default. If the pin is missing locally, on a trusted
+POSIX checkout run `blood toolchain install X.Y.Z` with the pinned version
+or `BLOOD_TOOLCHAIN_AUTO=1 blood --version` before offline checks.
+
+Verify `share/skill/.version` in the matching installed release before
+reading its `share/skill/SKILL.md`. If absent or mismatched, report it and
+use `blood guide` and `blood guide std`. Then read the [local skill](.agents/skills/delegation/SKILL.md).
+Leave explicit compiler upgrades to the coordinator in a separate commit.
 
 Use Blood for implementation and tests. Use invented material only.
 Demonstrate a failing case before fixing it. Keep failing seeds and
