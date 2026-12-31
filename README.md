@@ -63,5 +63,17 @@ records. A repeated submission reads Confirmed. Replaying Create returns
 Pending and replaying Ready returns Confirmed, even after the cutoff.
 Neither replay adds an action. The original commitment remains pending.
 
-This in-memory exercise uses one implementation. It tests caller behavior
-without testing durable storage, atomic commits or delivery.
+The dispatch example continues after the caller completes `CommitPlan`.
+Offer and ClaimOffer establish assignment 1 for `speaker` with cutoff 10.
+At tick 8 the caller saves the Dispatched decision and one pending `Send`,
+then loses the reply. Recovery requires all five receipts, the exact
+assignment in the Dispatched stage and the single outstanding action.
+The earlier confirmation alone cannot establish this checkpoint.
+
+At tick 30 the work still reads Confirmed. Each replay returns its saved
+decision without emitting another action. The pending `Send` remains on
+record, but its cutoff has passed and the caller must not send it.
+
+These in-memory examples use one implementation. They exercise caller
+recovery without testing durable storage, atomic commits or exactly-once
+delivery.

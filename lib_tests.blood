@@ -165,11 +165,12 @@ test "changed report evidence conflicts under a saved ID" {
     assert conflict.report == .Some(r) && conflict.action == .None
 }
 
-// Caller records for this two-event example, before any assignment or delivery.
+// Caller records before delivery of the pending action.
 @derive(Eq)
 priv struct Records {
     request: Request
     phase: Phase
+    assignment: Option<Assignment>
     history: Vec<Receipt>
     pending: Vec<Action>
 }
@@ -182,7 +183,7 @@ priv fn lose_reply() -> Records {
     assert first.mode == .Fresh && first.action == .None
     assert second.mode == .Fresh && second.action == .CommitPlan
     Records {
-        request: second.state.request.clone(), phase: second.state.phase,
+        request: second.state.request.clone(), phase: second.state.phase, assignment: second.state.assignment.clone(),
         history: [
             Receipt { event: creation, decision: first.decision },
             Receipt { event: ready, decision: second.decision },
@@ -191,23 +192,32 @@ priv fn lose_reply() -> Records {
     }
 }
 
-// The caller independently expects these exact two events and one undelivered action.
-priv fn restore_mix(saved: Option<Records>) -> Option<State> {
+// The caller knows which checkpoint to expect independently of the supplied records.
+priv fn restore_mix(saved: Option<Records>, after_dispatch: bool) -> Option<State> {
     let .Some(rows) = saved else { return .None }
     if rows.request != request() || rows.phase != .Confirmed { return .None }
-    if rows.history.len() != 2 || rows.pending != [Action.CommitPlan] { return .None }
-    if rows.history[0] != (Receipt { event: event("start", .Create(facts(false))), decision: .Pending }) {
-        return .None
+    let expected: Vec<Receipt> = [
+        Receipt { event: event("start", .Create(facts(false))), decision: .Pending },
+        Receipt { event: event("secure", .Ready(facts(true))), decision: .Confirmed },
+    ]
+    if after_dispatch {
+        expected.push(Receipt { event: event("offer", offer(10)), decision: .Offered })
+        expected.push(Receipt { event: event("claim", .ClaimOffer(claim(1))), decision: .Claimed })
+        expected.push(Receipt { event: event("send", .Dispatch(claim(1))), decision: .Dispatched })
+        if rows.assignment != .Some(expected_dispatch()) || rows.pending != [Action.Send] { return .None }
+    } else {
+        if rows.assignment.is_some() || rows.pending != [Action.CommitPlan] { return .None }
     }
-    if rows.history[1] != (Receipt { event: event("secure", .Ready(facts(true))), decision: .Confirmed }) {
-        return .None
-    }
-    .Some(State { request: rows.request.clone(), phase: rows.phase, assignment: .None, outcome: .None })
+    if rows.history != expected { return .None }
+    .Some(State {
+        request: rows.request.clone(), phase: rows.phase,
+        assignment: rows.assignment.clone(), outcome: .None,
+    })
 }
 
 test "caller handoff keeps one pending action after a lost reply" {
     let rows = lose_reply()
-    let .Some(current) = restore_mix(.Some(rows.clone())) else {
+    let .Some(current) = restore_mix(.Some(rows.clone()), false) else {
         assert false
         return
     }
@@ -227,29 +237,115 @@ test "caller handoff keeps one pending action after a lost reply" {
 }
 
 test "caller handoff refuses missing or inconsistent records" {
-    assert restore_mix(.None).is_none()
+    assert restore_mix(.None, false).is_none()
     let saved = lose_reply()
     let bad = saved.clone()
     bad.pending.clear()
-    assert restore_mix(.Some(bad)).is_none()
+    assert restore_mix(.Some(bad), false).is_none()
     bad = saved.clone()
     bad.phase = .Pending
-    assert restore_mix(.Some(bad)).is_none()
+    assert restore_mix(.Some(bad), false).is_none()
     bad = saved.clone()
     bad.request.binding = "mix/1:right@tone,left@tone"
     bad.history[0].event.request = bad.request.clone()
     bad.history[1].event.request = bad.request.clone()
-    assert restore_mix(.Some(bad)).is_none()
+    assert restore_mix(.Some(bad), false).is_none()
     for i in 0..2 {
         bad = saved.clone()
         bad.history = [saved.history[i].clone()]
-        assert restore_mix(.Some(bad)).is_none()
+        assert restore_mix(.Some(bad), false).is_none()
         bad = saved.clone()
         bad.history[i].event.authorized = false
-        assert restore_mix(.Some(bad)).is_none()
+        assert restore_mix(.Some(bad), false).is_none()
         bad = saved.clone()
         bad.history[i].decision = .Expired
-        assert restore_mix(.Some(bad)).is_none()
+        assert restore_mix(.Some(bad), false).is_none()
     }
-    assert restore_mix(.Some(saved)).is_some()
+    assert restore_mix(.Some(saved), false).is_some()
+}
+
+priv fn expected_dispatch() -> Assignment {
+    Assignment { worker: "speaker", number: 1, cutoff: 10, stage: .Dispatched }
+}
+
+priv fn lose_dispatch_reply() -> Records {
+    let rows = lose_reply()
+    let .Some(current) = restore_mix(.Some(rows.clone()), false) else {
+        assert false
+        return rows
+    }
+    // The caller has completed CommitPlan before making the offer.
+    rows.pending.clear()
+    let events = [
+        event("offer", offer(10)),
+        event("claim", .ClaimOffer(claim(1))),
+        event("send", .Dispatch(claim(1))),
+    ]
+    for e in events {
+        let step = decide(current, e, 8, .None)
+        assert step.mode == .Fresh
+        if e.command is .Dispatch(_) {
+            assert step.decision == .Dispatched && step.action == .Send
+        } else {
+            assert step.action == .None
+        }
+        rows.history.push(Receipt { event: e.clone(), decision: step.decision })
+        if step.action != .None { rows.pending.push(step.action) }
+        current = step.state.clone()
+    }
+    rows.phase = current.phase
+    rows.assignment = current.assignment.clone()
+    rows
+}
+
+test "caller handoff keeps one Send after a lost dispatch reply" {
+    let rows = lose_dispatch_reply()
+    let .Some(current) = restore_mix(.Some(rows.clone()), true) else {
+        assert false
+        return
+    }
+    assert status(current, request()) == .Some(Phase.Confirmed)
+    assert current.assignment == .Some(expected_dispatch())
+    let pending = rows.pending.clone()
+    for receipt in rows.history {
+        let replay = decide(current, receipt.event, 30, .Some(receipt.clone()))
+        assert replay.mode == .Replay && replay.decision == receipt.decision
+        assert replay.state == current && replay.action == .None
+        if replay.action != .None { pending.push(replay.action) }
+    }
+    assert pending == [Action.Send]
+}
+
+test "caller handoff rejects incomplete dispatch records" {
+    assert restore_mix(.None, true).is_none()
+    assert restore_mix(.Some(lose_reply()), true).is_none()
+    let saved = lose_dispatch_reply()
+    let bad = saved.clone()
+    bad.assignment = .None
+    assert restore_mix(.Some(bad), true).is_none()
+    bad = saved.clone()
+    bad.pending.clear()
+    assert restore_mix(.Some(bad), true).is_none()
+    bad = saved.clone()
+    bad.pending.push(.Send)
+    assert restore_mix(.Some(bad), true).is_none()
+    bad = saved.clone()
+    bad.history = saved.history.slice(0, 4)
+    assert restore_mix(.Some(bad), true).is_none()
+    for i in 2..5 {
+        bad = saved.clone()
+        bad.history[i].decision = .Expired
+        assert restore_mix(.Some(bad), true).is_none()
+    }
+    for i in 0..4 {
+        let a = expected_dispatch()
+        if i == 0 { a.worker = "monitor" }
+        if i == 1 { a.number = 2 }
+        if i == 2 { a.cutoff = 11 }
+        if i == 3 { a.stage = .Claimed }
+        bad = saved.clone()
+        bad.assignment = .Some(a)
+        assert restore_mix(.Some(bad), true).is_none()
+    }
+    assert restore_mix(.Some(saved), true).is_some()
 }
