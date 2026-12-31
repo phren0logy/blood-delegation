@@ -16,6 +16,21 @@ Demonstrate a failing case before fixing it. Keep failing seeds and
 check unchanged state on refusal. Run `blood check`, `blood test` and
 `blood lint` before committing. Record compiler, checks and limitations.
 
+## Before writing Blood code
+
+For every implementation task, including fixes, tests and small helpers,
+check the pinned release before the first code edit. Follow its skill.
+Use `blood guide list` and the relevant guide or command help to check
+built-in tooling. Consult `blood guide std`, search typed signatures with
+`blood map --sig 'std.*keyword*'` and check official packages with
+`blood pkg search keyword`. Substitute terms from the task. Inspect likely
+matches with `blood show --docs` or the matching package guidance.
+
+Prefer a suitable existing capability. In the handoff record the searches,
+what you reused or why a local implementation was needed. One line is
+enough. Repeat for a new need or compiler change. A search never authorizes
+adding a dependency or changing the toolchain.
+
 ## Development privacy
 
 Use independently invented examples only. Never search, open or process
