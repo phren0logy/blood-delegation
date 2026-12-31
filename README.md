@@ -5,17 +5,21 @@ helps an app assign a job to a worker and decide what can happen next.
 It tracks who claimed the job, when the assignment expires and whether
 a result has arrived.
 
-Suppose you order a poster. The print shop confirms your order, but
-the reply never reaches you. When you check order 42, the app uses
-Delegation to look up its status. You can see that the shop accepted
-the order without placing a second one.
+Suppose a photo app accepts a request to resize a photo and saves the
+confirmation, but the reply gets lost. After a restart, the app
+[reopens the saved record](docs/handoff.md) and asks Delegation about
+the same request. It finds job 27 confirmed without creating a second job.
+
+Confirmation means the app accepted the job. When the work finishes,
+the app checks the report. A verified failure closes the job too, but
+only a successful export gives you a file to collect.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/delegation.png">
-  <img src="docs/media/delegation.gif" width="960" alt="The reply gets lost. Order 42 is confirmed and one poster is waiting to print.">
+  <img src="docs/media/delegation.gif" width="960" alt="After a restart the app finds job 27 confirmed. It later verifies two reports. Job 27 produced harbor.jpg and job 28 failed without a file.">
 </picture>
 
-[Open the silent GIF (12 seconds)](docs/media/delegation.gif?raw=true) · [Still image](docs/media/delegation.png) · [Walk through recovery](#recovering-a-lost-reply)
+[Watch the silent walkthrough (20 seconds)](docs/media/delegation.gif?raw=true) · [See the lookup result](docs/media/delegation.png) · [Walk through recovery](#recovering-a-lost-reply)
 
 Your app saves the history, supplies the time, checks identities and
 verifies results. It also sends messages and runs the work. Delegation
