@@ -22,11 +22,3 @@ Follow startup, toolchain, and privacy rules in [AGENTS.md](../../../AGENTS.md).
 Follow the pinned `blood guide naming` and `blood guide style`. Use meaningful
 names and types that exclude invalid states where practical, and document
 nonobvious caller preconditions, invariants, and replay or evidence obligations.
-
-## Task references
-
-- Blood preflight before any code edit:
-  [docs/workflow.md#before-writing-blood-code](../../../docs/workflow.md#before-writing-blood-code)
-- Risk-based VM replay, test selection, proof bounds, and docs-only
-  applicability:
-  [docs/workflow.md#checks-and-proofs](../../../docs/workflow.md#checks-and-proofs)
