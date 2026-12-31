@@ -1,18 +1,33 @@
 namespace delegation
 
-test "second caller separates current status from the lost reply" {
-    let work = Request { key: "kite", binding: "fold/2:amber", cutoff: 15 }
-    let waiting = Inputs { verified: true, held: false, plan_ready: true }
-    let held = Inputs { verified: true, held: true, plan_ready: true }
-    let start = Event { id: "open", request: work.clone(), authorized: true, command: .Create(waiting) }
-    let ready = Event { id: "hold", request: work.clone(), authorized: true, command: .Ready(held) }
-    let first = decide(begin(work), start, 1, .None)
-    let next = decide(first.state, ready, 2, .None)
-    assert first.decision == .Pending && first.action == .None
-    assert next.decision == .Confirmed && next.action == .CommitPlan
-    assert next.state.phase == .Confirmed
+// None means wait for evidence. Unreadable or partial exports never establish absence.
+priv fn open_confirmation(request: Request, inventory_complete: bool, path: str) -> Option<Reopened> needs { std.sys.Fs } {
+    if !inventory_complete || path.is_empty() { return .None }
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return .None }
+    reopen_confirmation(request, inventory_complete, text)
+}
 
-    // Only the portable record survives the lost reply.
+priv fn sample_work() -> Request {
+    Request { key: "kite", binding: "fold/2:amber", cutoff: 15 }
+}
+
+priv fn sample_waiting() -> Inputs {
+    Inputs { verified: true, held: false, plan_ready: true }
+}
+
+priv fn sample_held() -> Inputs {
+    Inputs { verified: true, held: true, plan_ready: true }
+}
+
+priv fn sample_events(work: Request) -> (Event, Event) {
+    let start = Event { id: "open", request: work.clone(), authorized: true, command: .Create(sample_waiting()) }
+    let ready = Event { id: "hold", request: work.clone(), authorized: true, command: .Ready(sample_held()) }
+    (start, ready)
+}
+
+priv fn saved_confirmation_json(work: Request, start: Event, ready: Event) -> str {
+    let waiting = sample_waiting()
+    let held = sample_held()
     let saved = Confirmation {
         key: work.key.clone(), binding: work.binding.clone(), cutoff: work.cutoff, phase: "Confirmed",
         create: SavedInput {
@@ -25,30 +40,200 @@ test "second caller separates current status from the lost reply" {
         },
         pending: ["CommitPlan"],
     }
-    let text = std.json.encode(saved)
+    std.json.encode(saved)
+}
+
+priv fn phase_tag(phase: Option<Phase>) -> str {
+    if phase == .Some(.Confirmed) { "Confirmed" } else { "Other" }
+}
+
+priv fn step_tag(step: Step) -> str {
+    let mode = match step.mode {
+        .Replay => "Replay",
+        .Fresh => "Fresh",
+        .Conflict => "Conflict",
+    }
+    let decision = match step.decision {
+        .Pending => "Pending",
+        .Confirmed => "Confirmed",
+        _ => "Other",
+    }
+    let action = match step.action {
+        .None => "None",
+        .CommitPlan => "CommitPlan",
+        _ => "Other",
+    }
+    "$mode/$decision/$action"
+}
+
+priv fn pending_tag(pending: Vec<Action>) -> str {
+    if pending == [Action.CommitPlan] { "CommitPlan" } else { "Other" }
+}
+
+priv fn assert_recovered_decisions(rows: Reopened, work: Request, start: Event, ready: Event) -> str {
+    let before = rows.clone()
+    let current_phase = status(rows.current, work)
+    assert current_phase == .Some(Phase.Confirmed)
+    assert rows.history.len() == 2 && rows.pending == [Action.CommitPlan]
+
+    let .Some(replay) = retry_saved(rows, start, 20) else {
+        assert false
+        return ""
+    }
+    assert replay.mode == .Replay && replay.decision == .Pending
+    assert replay.state == rows.current && replay.action == .None
+
+    let .Some(again) = retry_saved(rows, ready, 20) else {
+        assert false
+        return ""
+    }
+    assert again.mode == .Replay && again.decision == .Confirmed
+    assert again.state == rows.current && again.action == .None
+
+    let altered = ready.clone()
+    altered.command = .Ready(sample_waiting())
+    let .Some(conflict) = retry_saved(rows, altered, 20) else {
+        assert false
+        return ""
+    }
+    assert conflict.mode == .Conflict && conflict.decision == .Conflict
+    assert conflict.state == rows.current && conflict.action == .None
+
+    let unknown = start.clone()
+    unknown.id = "other"
+    assert retry_saved(rows, unknown, 20).is_none()
+    assert rows == before
+    "${rows.current.request.key}:${phase_tag(current_phase)}:${step_tag(replay)}:${step_tag(again)}:${pending_tag(rows.pending)}"
+}
+
+priv fn handoff_child_env(export_path: str, proof_path: str) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = [
+        "BLOOD_NO_VERDICT_CACHE=1",
+        "DELEGATION_SAVED_EXPORT=$export_path",
+        "DELEGATION_INVENTORY=complete",
+        "DELEGATION_RECOVERY_PROOF=$proof_path",
+    ]
+    let allow = [
+        "PATH", "HOME", "TMPDIR", "BLOOD_CC", "BLOOD_CPU", "BLOOD_STD_STORE",
+        "SystemRoot", "USERPROFILE", "LOCALAPPDATA", "TEMP", "TMP", "COMSPEC",
+    ]
+    for key in allow {
+        if std.sys.Env.var(key) is .Some(val) {
+            env.push("$key=$val")
+        }
+    }
+    env
+}
+
+test "second caller separates current status from the lost reply" {
+    let work = sample_work()
+    let (start, ready) = sample_events(work)
+    let first = decide(begin(work), start, 1, .None)
+    let next = decide(first.state, ready, 2, .None)
+    assert first.decision == .Pending && first.action == .None
+    assert next.decision == .Confirmed && next.action == .CommitPlan
+    assert next.state.phase == .Confirmed
+
+    // Only the portable record survives the lost reply.
+    let text = saved_confirmation_json(work, start, ready)
     assert reopen_confirmation(work, false, text).is_none()
     assert reopen_confirmation(work, true, "").is_none()
+    let zero_cutoff = Request { cutoff: 0, ..work.clone() }
+    let (zero_start, zero_ready) = sample_events(zero_cutoff)
+    let zero_text = saved_confirmation_json(zero_cutoff, zero_start, zero_ready)
+    assert reopen_confirmation(zero_cutoff, true, zero_text).is_none()
+
     let .Some(rows) = reopen_confirmation(work, true, text) else {
         assert false
         return
     }
-    assert status(rows.current, work) == .Some(Phase.Confirmed)
     assert rows.current == next.state && rows.pending == [next.action]
-    assert rows.history.len() == 2
-    let .Some(replay) = retry_saved(rows, start, 20) else {
-        assert false
-        return
+    assert assert_recovered_decisions(rows, work, start, ready) == "kite:Confirmed:Replay/Pending/None:Replay/Confirmed/None:CommitPlan"
+}
+
+test "saved export refuses incomplete inventory or unreadable input" {
+    provide { std.sys.MemFs } {
+        let work = sample_work()
+        let (start, ready) = sample_events(work)
+        let first = decide(begin(work), start, 1, .None)
+        let next = decide(first.state, ready, 2, .None)
+        assert first.decision == .Pending && next.decision == .Confirmed
+        let exported = saved_confirmation_json(work, start, ready)
+        let partial: view str = exported[0..24]
+
+        std.sys.write_text("confirmation.json", exported)?
+        std.sys.write_text("empty.json", "")?
+        std.sys.write_text("partial.json", partial.to_owned())?
+        std.sys.Fs.write("corrupt.json", [0xffu8, 0xfeu8])?
+
+        assert open_confirmation(work, false, "confirmation.json").is_none()
+        assert open_confirmation(work, true, "").is_none()
+        assert open_confirmation(work, true, "missing.json").is_none()
+        assert open_confirmation(work, true, "corrupt.json").is_none()
+        assert open_confirmation(work, true, "empty.json").is_none()
+        assert open_confirmation(work, true, "partial.json").is_none()
+
+        let mismatched = Request { binding: "fold/2:cobalt", ..work.clone() }
+        assert open_confirmation(mismatched, true, "confirmation.json").is_none()
+        assert std.sys.Fs.read_text("confirmation.json")? == exported
+
+        let .Some(rows) = open_confirmation(work, true, "confirmation.json") else {
+            assert false
+            return
+        }
+        assert rows.current == next.state && rows.pending == [Action.CommitPlan]
+        assert assert_recovered_decisions(rows, work, start, ready) == "kite:Confirmed:Replay/Pending/None:Replay/Confirmed/None:CommitPlan"
     }
-    assert replay.mode == .Replay && replay.decision == .Pending
-    assert replay.state == rows.current && replay.action == .None
-    let .Some(again) = retry_saved(rows, ready, 20) else {
-        assert false
-        return
+}
+
+test "fresh process opens saved export and recovers decisions" {
+    provide { std.sys.Host } {
+        let work = sample_work()
+        let (start, ready) = sample_events(work)
+        if std.sys.Env.var("DELEGATION_SAVED_EXPORT") is .Some(export_path) {
+            let inventory_complete = (std.sys.Env.var("DELEGATION_INVENTORY") ?? "") == "complete"
+            let .Some(proof_path) = std.sys.Env.var("DELEGATION_RECOVERY_PROOF") else {
+                assert false
+                return
+            }
+            let .Some(rows) = open_confirmation(work, inventory_complete, export_path) else {
+                assert false
+                return
+            }
+            let summary = assert_recovered_decisions(rows, work, start, ready)
+            std.sys.write_text(proof_path, summary)?
+            return
+        }
+
+        let first = decide(begin(work), start, 1, .None)
+        let next = decide(first.state, ready, 2, .None)
+        assert first.decision == .Pending && first.action == .None
+        assert next.decision == .Confirmed && next.action == .CommitPlan
+
+        let dir = std.r#test.TempDir.with_prefix("handoff")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let export_path = dir.join("confirmation.json")?
+        let proof_path = dir.join("recovered.txt")?
+        let child_db = dir.join("db")?
+
+        let exported = saved_confirmation_json(work, start, ready)
+        std.sys.write_text(export_path, exported)?
+        assert !std.sys.Fs.exists(proof_path)?
+
+        let cmd = std.sys.command("blood")
+        cmd.args = [
+            "--db",
+            child_db,
+            "test",
+            "--offline",
+            "--engine",
+            "native",
+            "-k",
+            "fresh process opens saved export and recovers decisions",
+        ]
+        cmd.env = .Some(handoff_child_env(export_path, proof_path))
+        let _ = std.sys.Process.run(cmd)?
+        assert std.sys.Fs.read_text(proof_path)? == "kite:Confirmed:Replay/Pending/None:Replay/Confirmed/None:CommitPlan"
+        assert std.sys.Fs.read_text(export_path)? == exported
     }
-    assert again.mode == .Replay && again.decision == .Confirmed
-    assert again.state == rows.current && again.action == .None
-    let unknown = start.clone()
-    unknown.id = "other"
-    assert retry_saved(rows, unknown, 20).is_none()
-    assert rows.pending == [Action.CommitPlan]
 }
