@@ -43,21 +43,49 @@ priv fn saved_confirmation_json(work: Request, start: Event, ready: Event) -> st
     std.json.encode(saved)
 }
 
-priv fn assert_recovered_decisions(rows: Reopened, work: Request, start: Event, ready: Event) {
+priv fn phase_tag(phase: Option<Phase>) -> str {
+    if phase == .Some(.Confirmed) { "Confirmed" } else { "Other" }
+}
+
+priv fn step_tag(step: Step) -> str {
+    let mode = match step.mode {
+        .Replay => "Replay",
+        .Fresh => "Fresh",
+        .Conflict => "Conflict",
+    }
+    let decision = match step.decision {
+        .Pending => "Pending",
+        .Confirmed => "Confirmed",
+        _ => "Other",
+    }
+    let action = match step.action {
+        .None => "None",
+        .CommitPlan => "CommitPlan",
+        _ => "Other",
+    }
+    "$mode/$decision/$action"
+}
+
+priv fn pending_tag(pending: Vec<Action>) -> str {
+    if pending == [Action.CommitPlan] { "CommitPlan" } else { "Other" }
+}
+
+priv fn assert_recovered_decisions(rows: Reopened, work: Request, start: Event, ready: Event) -> str {
     let before = rows.clone()
-    assert status(rows.current, work) == .Some(Phase.Confirmed)
+    let current_phase = status(rows.current, work)
+    assert current_phase == .Some(Phase.Confirmed)
     assert rows.history.len() == 2 && rows.pending == [Action.CommitPlan]
 
     let .Some(replay) = retry_saved(rows, start, 20) else {
         assert false
-        return
+        return ""
     }
     assert replay.mode == .Replay && replay.decision == .Pending
     assert replay.state == rows.current && replay.action == .None
 
     let .Some(again) = retry_saved(rows, ready, 20) else {
         assert false
-        return
+        return ""
     }
     assert again.mode == .Replay && again.decision == .Confirmed
     assert again.state == rows.current && again.action == .None
@@ -66,7 +94,7 @@ priv fn assert_recovered_decisions(rows: Reopened, work: Request, start: Event, 
     altered.command = .Ready(sample_waiting())
     let .Some(conflict) = retry_saved(rows, altered, 20) else {
         assert false
-        return
+        return ""
     }
     assert conflict.mode == .Conflict && conflict.decision == .Conflict
     assert conflict.state == rows.current && conflict.action == .None
@@ -75,52 +103,26 @@ priv fn assert_recovered_decisions(rows: Reopened, work: Request, start: Event, 
     unknown.id = "other"
     assert retry_saved(rows, unknown, 20).is_none()
     assert rows == before
+    "${rows.current.request.key}:${phase_tag(current_phase)}:${step_tag(replay)}:${step_tag(again)}:${pending_tag(rows.pending)}"
 }
 
-priv fn handoff_child_env(export_path: str, inventory: str) -> Vec<str> needs { std.sys.Env } {
-    let env: Vec<str> = []
-    for pair in std.sys.Env.vars() {
-        if pair.0 != "DELEGATION_SAVED_EXPORT" && pair.0 != "DELEGATION_INVENTORY" && pair.0 != "BLOOD_DB" {
-            env.push("${pair.0}=${pair.1}")
+priv fn handoff_child_env(export_path: str, proof_path: str) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = [
+        "BLOOD_NO_VERDICT_CACHE=1",
+        "DELEGATION_SAVED_EXPORT=$export_path",
+        "DELEGATION_INVENTORY=complete",
+        "DELEGATION_RECOVERY_PROOF=$proof_path",
+    ]
+    let allow = [
+        "PATH", "HOME", "TMPDIR", "BLOOD_CC", "BLOOD_CPU", "BLOOD_STD_STORE",
+        "SystemRoot", "USERPROFILE", "LOCALAPPDATA", "TEMP", "TMP", "COMSPEC",
+    ]
+    for key in allow {
+        if std.sys.Env.var(key) is .Some(val) {
+            env.push("$key=$val")
         }
     }
-    env.push("DELEGATION_SAVED_EXPORT=$export_path")
-    env.push("DELEGATION_INVENTORY=$inventory")
     env
-}
-
-priv struct ChildRun {
-    passed: bool
-    output: std.sys.Output
-}
-
-priv fn run_fresh_recovery(
-    child_db: str,
-    export_path: str,
-    inventory: str,
-) -> ChildRun needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command("blood")
-    cmd.args = [
-        "--db",
-        child_db.clone(),
-        "test",
-        "--offline",
-        "--engine",
-        "native",
-        "-k",
-        "fresh process opens saved export and recovers decisions",
-    ]
-    cmd.env = .Some(handoff_child_env(export_path, inventory))
-    try {
-        ChildRun { passed: true, output: std.sys.Process.run(cmd)? }
-    } catch {
-        std.sys.Nonzero { output } => ChildRun { passed: false, output },
-        _ => ?,
-    }
-}
-
-priv fn output_has(out: std.sys.Output, needle: str) -> bool {
-    out.stdout.contains(needle) || out.stderr.contains(needle)
 }
 
 test "second caller separates current status from the lost reply" {
@@ -146,7 +148,7 @@ test "second caller separates current status from the lost reply" {
         return
     }
     assert rows.current == next.state && rows.pending == [next.action]
-    assert_recovered_decisions(rows, work, start, ready)
+    assert assert_recovered_decisions(rows, work, start, ready) == "kite:Confirmed:Replay/Pending/None:Replay/Confirmed/None:CommitPlan"
 }
 
 test "saved export refuses incomplete inventory or unreadable input" {
@@ -180,7 +182,7 @@ test "saved export refuses incomplete inventory or unreadable input" {
             return
         }
         assert rows.current == next.state && rows.pending == [Action.CommitPlan]
-        assert_recovered_decisions(rows, work, start, ready)
+        assert assert_recovered_decisions(rows, work, start, ready) == "kite:Confirmed:Replay/Pending/None:Replay/Confirmed/None:CommitPlan"
     }
 }
 
@@ -190,12 +192,16 @@ test "fresh process opens saved export and recovers decisions" {
         let (start, ready) = sample_events(work)
         if std.sys.Env.var("DELEGATION_SAVED_EXPORT") is .Some(export_path) {
             let inventory_complete = (std.sys.Env.var("DELEGATION_INVENTORY") ?? "") == "complete"
-            assert open_confirmation(work, false, export_path).is_none()
+            let .Some(proof_path) = std.sys.Env.var("DELEGATION_RECOVERY_PROOF") else {
+                assert false
+                return
+            }
             let .Some(rows) = open_confirmation(work, inventory_complete, export_path) else {
                 assert false
                 return
             }
-            assert_recovered_decisions(rows, work, start, ready)
+            let summary = assert_recovered_decisions(rows, work, start, ready)
+            std.sys.write_text(proof_path, summary)?
             return
         }
 
@@ -207,27 +213,27 @@ test "fresh process opens saved export and recovers decisions" {
         let dir = std.r#test.TempDir.with_prefix("handoff")?
         defer { let _ = try std.r#test.TempDir.close(move dir) }
         let export_path = dir.join("confirmation.json")?
-        let partial_path = dir.join("partial.json")?
-        let missing_path = dir.join("missing.json")?
+        let proof_path = dir.join("recovered.txt")?
         let child_db = dir.join("db")?
 
         let exported = saved_confirmation_json(work, start, ready)
-        let partial: view str = exported[0..24]
         std.sys.write_text(export_path, exported)?
-        std.sys.write_text(partial_path, partial.to_owned())?
+        assert !std.sys.Fs.exists(proof_path)?
 
-        let recovered = run_fresh_recovery(child_db, export_path, "complete")?
-        assert recovered.passed && output_has(recovered.output, "executed=1 passed=1 failed=0")
+        let cmd = std.sys.command("blood")
+        cmd.args = [
+            "--db",
+            child_db,
+            "test",
+            "--offline",
+            "--engine",
+            "native",
+            "-k",
+            "fresh process opens saved export and recovers decisions",
+        ]
+        cmd.env = .Some(handoff_child_env(export_path, proof_path))
+        let _ = std.sys.Process.run(cmd)?
+        assert std.sys.Fs.read_text(proof_path)? == "kite:Confirmed:Replay/Pending/None:Replay/Confirmed/None:CommitPlan"
         assert std.sys.Fs.read_text(export_path)? == exported
-
-        let incomplete_inv = run_fresh_recovery(child_db, export_path, "incomplete")?
-        assert !incomplete_inv.passed && output_has(incomplete_inv.output, "executed=1 passed=0 failed=1")
-        assert std.sys.Fs.read_text(export_path)? == exported
-
-        let truncated = run_fresh_recovery(child_db, partial_path, "complete")?
-        assert !truncated.passed && output_has(truncated.output, "executed=1 passed=0 failed=1")
-
-        let unreadable = run_fresh_recovery(child_db, missing_path, "complete")?
-        assert !unreadable.passed && output_has(unreadable.output, "executed=1 passed=0 failed=1")
     }
 }
