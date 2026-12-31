@@ -1,0 +1,69 @@
+namespace delegation
+
+// One checkpoint before assignment. Both events share the exact request.
+@derive(std.Json)
+priv struct SavedInput {
+    id: str
+    authorized: bool
+    verified: bool
+    held: bool
+    plan_ready: bool
+    decision: str
+}
+
+@derive(std.Json)
+priv struct Confirmation {
+    key: str
+    binding: str
+    cutoff: u64
+    phase: str
+    create: SavedInput
+    ready: SavedInput
+    pending: Vec<str>
+}
+
+priv struct Reopened {
+    current: State
+    history: Vec<Receipt>
+    pending: Vec<Action>
+}
+
+// None means wait for evidence. This caller never establishes absence.
+priv fn reopen_confirmation(request: Request, inventory_complete: bool, text: str) -> Option<Reopened> {
+    if !inventory_complete { return .None }
+    let .Some(saved) = (try std.json.decode<Confirmation>(text)).ok() else { return .None }
+    let original = Request { key: saved.key.clone(), binding: saved.binding.clone(), cutoff: saved.cutoff }
+    if original != request || saved.phase != "Confirmed" || saved.pending != ["CommitPlan"] {
+        return .None
+    }
+    let start = saved.create.clone()
+    let ready = saved.ready.clone()
+    if start.id.is_empty() || ready.id.is_empty() || start.id == ready.id { return .None }
+    if !start.authorized || !ready.authorized || start.decision != "Pending" || ready.decision != "Confirmed" {
+        return .None
+    }
+    let first = Inputs { verified: start.verified, held: start.held, plan_ready: start.plan_ready }
+    let last = Inputs { verified: ready.verified, held: ready.held, plan_ready: ready.plan_ready }
+    if first.verified && first.held && first.plan_ready { return .None }
+    if !last.verified || !last.held || !last.plan_ready { return .None }
+    let creation = Event { id: start.id.clone(), request: original.clone(), authorized: start.authorized, command: .Create(first) }
+    let confirmation = Event { id: ready.id.clone(), request: original.clone(), authorized: ready.authorized, command: .Ready(last) }
+    .Some(Reopened {
+        current: State { request: original, phase: .Confirmed, assignment: .None, outcome: .None },
+        history: [
+            Receipt { event: creation, decision: .Pending },
+            Receipt { event: confirmation, decision: .Confirmed },
+        ],
+        pending: [Action.CommitPlan],
+    })
+}
+
+// This checkpoint supports retries only. A missing receipt cannot authorize a fresh event.
+priv fn retry_saved(rows: Reopened, event: Event, now: u64) -> Option<Step> {
+    for receipt in rows.history {
+        if receipt.event.id == event.id {
+            return .Some(decide(rows.current, event, now, .Some(receipt.clone())))
+        }
+    }
+    .None
+}

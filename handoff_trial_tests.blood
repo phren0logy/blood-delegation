@@ -1,0 +1,54 @@
+namespace delegation
+
+test "second caller separates current status from the lost reply" {
+    let work = Request { key: "kite", binding: "fold/2:amber", cutoff: 15 }
+    let waiting = Inputs { verified: true, held: false, plan_ready: true }
+    let held = Inputs { verified: true, held: true, plan_ready: true }
+    let start = Event { id: "open", request: work.clone(), authorized: true, command: .Create(waiting) }
+    let ready = Event { id: "hold", request: work.clone(), authorized: true, command: .Ready(held) }
+    let first = decide(begin(work), start, 1, .None)
+    let next = decide(first.state, ready, 2, .None)
+    assert first.decision == .Pending && first.action == .None
+    assert next.decision == .Confirmed && next.action == .CommitPlan
+    assert next.state.phase == .Confirmed
+
+    // Only the portable record survives the lost reply.
+    let saved = Confirmation {
+        key: work.key.clone(), binding: work.binding.clone(), cutoff: work.cutoff, phase: "Confirmed",
+        create: SavedInput {
+            id: start.id.clone(), authorized: start.authorized, verified: waiting.verified,
+            held: waiting.held, plan_ready: waiting.plan_ready, decision: "Pending",
+        },
+        ready: SavedInput {
+            id: ready.id.clone(), authorized: ready.authorized, verified: held.verified,
+            held: held.held, plan_ready: held.plan_ready, decision: "Confirmed",
+        },
+        pending: ["CommitPlan"],
+    }
+    let text = std.json.encode(saved)
+    assert reopen_confirmation(work, false, text).is_none()
+    assert reopen_confirmation(work, true, "").is_none()
+    let .Some(rows) = reopen_confirmation(work, true, text) else {
+        assert false
+        return
+    }
+    assert status(rows.current, work) == .Some(Phase.Confirmed)
+    assert rows.current == next.state && rows.pending == [next.action]
+    assert rows.history.len() == 2
+    let .Some(replay) = retry_saved(rows, start, 20) else {
+        assert false
+        return
+    }
+    assert replay.mode == .Replay && replay.decision == .Pending
+    assert replay.state == rows.current && replay.action == .None
+    let .Some(again) = retry_saved(rows, ready, 20) else {
+        assert false
+        return
+    }
+    assert again.mode == .Replay && again.decision == .Confirmed
+    assert again.state == rows.current && again.action == .None
+    let unknown = start.clone()
+    unknown.id = "other"
+    assert retry_saved(rows, unknown, 20).is_none()
+    assert rows.pending == [Action.CommitPlan]
+}
