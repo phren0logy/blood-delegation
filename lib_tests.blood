@@ -74,18 +74,78 @@ priv fn dispatched() -> State {
 }
 
 priv fn report() -> Report {
-    Report { id: "take", claimant: claim(2), outcome: "mix-a", verified: true, evidence: "tag|unmodified|007" }
+    Report {
+        id: "take", claimant: claim(2), outcome: .Deliverable("mix-a"),
+        verified: true, evidence: "tag|unmodified|007",
+    }
 }
 
 test "assignment cutoff permits completion only once" {
     let s = dispatched()
     assert run(s, "retry", .Dispatch(claim(2)), 10, .Expired) == s
     let done = run(s, "result", .Finish(report()), 10, .Accepted)
-    assert done.outcome == .Some("mix-a")
+    assert done.outcome == .Some(Outcome.Deliverable("mix-a"))
     assert run(done, "duplicate", .Finish(report()), 11, .Duplicate) == done
     let other = report()
-    other.outcome = "mix-b"
+    other.outcome = .Deliverable("mix-b")
     assert run(done, "other", .Finish(other), 12, .Review) == done
+}
+
+priv fn assert_unchanged_report(s: State, id: str, r: Report, expected: Decision) {
+    let e = event(id, .Finish(r.clone()))
+    let step = decide(s, e, 24, .None)
+    assert step.mode == .Fresh && step.decision == expected
+    assert step.state == s && step.action == .None && step.report == .Some(r.clone())
+    assert_replay_and_conflict(s, e, expected)
+}
+
+test "failure and deliverable with the same reference require review" {
+    let failure = Report { id: "fault", outcome: .Failure("mix-a"), ..report() }
+    let failed = run(dispatched(), "failed", .Finish(failure.clone()), 10, .Accepted)
+    assert_unchanged_report(failed, "output", report(), .Review)
+    let delivered = run(dispatched(), "output", .Finish(report()), 10, .Accepted)
+    assert_unchanged_report(delivered, "failed", failure, .Review)
+}
+
+test "verified failure survives a lost reply and revision without a deliverable" {
+    let failure = Report { outcome: .Failure("mix-a"), ..report() }
+    let e = event("failed", .Finish(failure.clone()))
+    let step = decide(dispatched(), e, 21, .None)
+    assert step.mode == .Fresh && step.decision == .Accepted && step.action == .SaveOutcome
+    assert step.report == .Some(failure.clone())
+    assert status(step.state, request()) == .Some(Phase.Finished)
+    assert step.state.outcome == .Some(Outcome.Failure("mix-a"))
+
+    let resend = Report { id: "echo", evidence: "tag|additional|008", ..failure.clone() }
+    assert_unchanged_report(step.state, "echo", resend, .Duplicate)
+    let other = Report { outcome: .Failure("mix-b"), ..failure.clone() }
+    assert_unchanged_report(step.state, "other", other, .Review)
+    let revised = run(step.state, "revise", .Supersede { replacement_key: "studio/loop-b" }, 25, .Superseded)
+    assert revised.outcome == step.state.outcome && revised.phase == .Finished
+    let saved = Receipt { event: e.clone(), decision: step.decision }
+    let replay = decide(revised, e, 26, .Some(saved.clone()))
+    assert replay.mode == .Replay && replay.decision == .Accepted && replay.report == .Some(failure)
+    assert replay.state == revised && replay.action == .None
+    let changed = decide(revised, event("failed", .Finish(report())), 27, .Some(saved))
+    assert changed.mode == .Conflict && changed.report == .Some(report())
+    assert changed.state == revised && changed.action == .None
+}
+
+test "failure needs verification and the current open dispatch even after expiry" {
+    let sent = dispatched()
+    let failure = Report { outcome: .Failure("silent-track"), ..report() }
+    let unconfirmed = Report { verified: false, ..failure.clone() }
+    assert_unchanged_report(sent, "uncertain", unconfirmed, .Unverified)
+    let wrong = Report { claimant: Claim { worker: "monitor", number: 2 }, ..failure.clone() }
+    assert_unchanged_report(sent, "wrong", wrong, .WrongClaim)
+    let replaced = run(sent, "third", offer(20), 9, .Offered)
+    assert_unchanged_report(replaced, "old", failure, .WrongClaim)
+    let early = Report { claimant: claim(3), ..failure.clone() }
+    assert_unchanged_report(replaced, "early", early, .OutOfOrder)
+    let cancelled = run(sent, "cancel", .Cancel, 9, .Cancelled)
+    assert_unchanged_report(cancelled, "late", failure, .Closed)
+    let revised = run(sent, "revise", .Supersede { replacement_key: "studio/loop-b" }, 9, .Superseded)
+    assert_unchanged_report(revised, "late", failure, .Closed)
 }
 
 test "same worker replacement before and after assignment cutoff" {
@@ -122,7 +182,7 @@ test "cancel before delivery keeps both evidence envelopes" {
 test "cancel after completion preserves outcome" {
     let done = run(dispatched(), "result", .Finish(report()), 9, .Accepted)
     assert run(done, "cancel", .Cancel, 10, .Closed) == done
-    assert done.outcome == .Some("mix-a")
+    assert done.outcome == .Some(Outcome.Deliverable("mix-a"))
 }
 
 test "revision before creation blocks the delayed original" {

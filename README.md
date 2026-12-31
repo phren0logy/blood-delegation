@@ -31,8 +31,8 @@ applies the rules to one job at a time, entirely in memory.
    fixed. Store routes separately. Give the cutoff in integer ticks.
 2. **Look up the job first.** For a known key, call
    `delegation.status(state, request)`. A match gives you the current phase.
-   Read any result from `state.outcome`. A return value of `None` means the
-   request conflicts with the saved job. This lookup creates no event.
+   If `status` returns `None`, the request conflicts with the saved job.
+   For finished work, inspect `state.outcome`. This lookup creates no event.
    If history is uncertain, wait. For a submission, call
    `delegation.begin(request)` only after you know the key is absent and
    no newer request has replaced it.
@@ -65,7 +65,19 @@ Offer allocates the next number. Set overlap_safe only when earlier
 execution cannot act again or overlap is safe and explicitly authorized.
 Pass declines an offer. ClaimOffer precedes Dispatch. Cutoffs are exclusive
 for new execution. Finish can arrive after either cutoff for a previously
-dispatched current claim. A different verified outcome needs review.
+dispatched current claim.
+
+Set `Report.outcome` to `Deliverable(reference)` for an immutable result
+manifest or `Failure(identity)` for a terminal failure. Set `verified` only
+after checking the manifest or confirming the failure. A missing reply
+alone cannot establish failure. Either verified outcome can finish work.
+`Accepted` and `SaveOutcome` record that decision. Only `Deliverable`
+identifies a result for collection.
+
+Save the variant along with its value. For an eligible report under a
+fresh event ID, the same verified outcome is a duplicate. A different
+value or a change between `Failure` and `Deliverable` requires review
+and preserves the first outcome.
 
 Every Finish returns the supplied report in `step.report`, including on
 refusal. Preserve its identity and opaque evidence string unchanged.

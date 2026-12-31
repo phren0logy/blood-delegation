@@ -13,12 +13,16 @@ pub enum Stage { Offered, Declined, Claimed, Dispatched }
 @derive(Eq)
 pub struct Assignment { number: u64, worker: str, cutoff: u64, stage: Stage }
 
+/// Immutable result manifest reference or confirmed failure identity, supplied by the caller.
+@derive(Eq)
+pub enum Outcome { Deliverable(str), Failure(str) }
+
 @derive(Eq)
 pub struct State {
     request: Request
     phase: Phase
     assignment: Option<Assignment>
-    outcome: Option<str>
+    outcome: Option<Outcome>
     /// Replacement work key, including when the original had already finished.
     superseded_by: Option<str>
 }
@@ -44,7 +48,8 @@ pub struct Claim { number: u64, worker: str }
 pub struct Report {
     id: str
     claimant: Claim
-    outcome: str
+    outcome: Outcome
+    /// The caller verified the identified deliverable or confirmed the reported failure.
     verified: bool
     evidence: str
 }
