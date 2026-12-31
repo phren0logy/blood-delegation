@@ -5,7 +5,7 @@ namespace delegation
 pub struct Request { key: str, binding: str, cutoff: u64 }
 
 @derive(Copy, Eq)
-pub enum Phase { New, Pending, Confirmed, Declined, Cancelled, Finished }
+pub enum Phase { New, Pending, Confirmed, Declined, Cancelled, Finished, Superseded }
 
 @derive(Copy, Eq)
 pub enum Stage { Offered, Declined, Claimed, Dispatched }
@@ -19,11 +19,13 @@ pub struct State {
     phase: Phase
     assignment: Option<Assignment>
     outcome: Option<str>
+    /// Replacement work key, including when the original had already finished.
+    superseded_by: Option<str>
 }
 
 /// Only for a key whose absence the caller has established.
 pub fn begin(request: Request) -> State {
-    State { request: request.clone(), phase: .New, assignment: .None, outcome: .None }
+    State { request: request.clone(), phase: .New, assignment: .None, outcome: .None, superseded_by: .None }
 }
 
 /// A mismatched submission has no status and must be treated as a conflict.
@@ -58,6 +60,8 @@ pub enum Command {
     Dispatch(Claim)
     Cancel
     Finish(Report)
+    /// The event binds the original request. The caller verifies the fresh key and authority over both.
+    Supersede { replacement_key: str }
 }
 
 @derive(Eq)
@@ -67,7 +71,7 @@ pub struct Event { id: str, request: Request, authorized: bool, command: Command
 pub enum Decision {
     Pending, Confirmed, Declined, Offered, Passed, Claimed, Dispatched,
     Cancelled, Accepted, Duplicate, Review, Conflict, Unauthorized,
-    Closed, OutOfOrder, Expired, UnsafeOverlap, WrongClaim, Unverified
+    Closed, OutOfOrder, Expired, UnsafeOverlap, WrongClaim, Unverified, Superseded
 }
 
 @derive(Eq)
@@ -107,6 +111,7 @@ pub fn decide(state: State, event: Event, now: u64, saved: Option<Receipt>) -> S
         .Confirmed => .CommitPlan,
         .Dispatched => .Send,
         .Cancelled => .Stop,
+        .Superseded if state.phase == .Pending || state.phase == .Confirmed => .Stop,
         .Accepted => .SaveOutcome,
         _ => .None,
     }
@@ -115,6 +120,16 @@ pub fn decide(state: State, event: Event, now: u64, saved: Option<Receipt>) -> S
 
 priv fn advance(mut state: State, event: Event, now: u64) -> Decision {
     if !event.authorized { return .Unauthorized }
+    if state.superseded_by.is_some() { return .Closed }
+    // A notice can precede Create or arrive after expiry. Keep any prior terminal decision.
+    if event.command is .Supersede { replacement_key } {
+        if replacement_key.is_empty() || replacement_key == state.request.key { return .Conflict }
+        state.superseded_by = .Some(replacement_key.clone())
+        if state.phase == .New || state.phase == .Pending || state.phase == .Confirmed {
+            state.phase = .Superseded
+        }
+        return .Superseded
+    }
     if event.command is .Finish(r) { return finish(mut state, r) }
     if state.phase == .Finished || state.phase == .Cancelled || state.phase == .Declined {
         return .Closed

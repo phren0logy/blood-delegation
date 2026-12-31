@@ -33,9 +33,11 @@ applies the rules to one job at a time, entirely in memory.
    `delegation.status(state, request)`. A match gives you the current phase.
    Read any result from `state.outcome`. A return value of `None` means the
    request conflicts with the saved job. This lookup creates no event.
-   If history is uncertain, wait. Call `delegation.begin(request)` only
-   after you know the key is absent and no newer request has replaced it.
-   The job stays provisional until `Create` succeeds.
+   If history is uncertain, wait. For a submission, call
+   `delegation.begin(request)` only after you know the key is absent and
+   no newer request has replaced it.
+   A new job stays provisional until `Create` succeeds. A revision notice
+   can close it before that happens.
 3. **Check each event.** Find its saved `Receipt` by event ID in this job's
    history. Pass `None` only if the ID is new. Call
    `delegation.decide(state, event, now, saved)` with the original
@@ -69,6 +71,22 @@ Every Finish returns the supplied report in `step.report`, including on
 refusal. Preserve its identity and opaque evidence string unchanged.
 A resend under a fresh event ID is a new decision. Validate and deduplicate
 evidence independently of event IDs. This package does no accounting.
+
+### When a revision arrives
+
+Send the original coordinator a `Supersede` event with the exact original
+`request` and the new `replacement_key`. Verify authority over both and
+that the replacement has a fresh work ID. If the original key is known
+to be absent, use `begin` with the original request and apply the notice
+directly. There is no need to wait for either submission or the new inputs.
+
+Save `state.superseded_by` with the rest of the decision. New, pending and
+confirmed work now reads `Superseded`. A delayed `Create` is closed.
+Pending and confirmed work also proposes `Stop`. Invalidate queued sends
+and block new spending when saving the change. Keep prior terminal phases
+and outcomes as history. Replaying a dispatch or acceptance returns its
+old decision without an action. Fresh reports return `Closed` with their
+evidence intact. The replacement goes through its own submission.
 
 See [the executable examples](lib_tests.blood) for a two-clip mix, lost
 confirmation, exact replay and competing delivery orders. Run `blood check`,

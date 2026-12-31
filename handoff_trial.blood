@@ -53,7 +53,7 @@ priv fn reopen_confirmation(request: Request, inventory_complete: bool, text: st
     let creation = Event { id: start.id.clone(), request: original.clone(), authorized: start.authorized, command: .Create(first) }
     let confirmation = Event { id: ready.id.clone(), request: original.clone(), authorized: ready.authorized, command: .Ready(last) }
     .Some(Reopened {
-        current: State { request: original, phase: .Confirmed, assignment: .None, outcome: .None },
+        current: State { request: original, phase: .Confirmed, assignment: .None, outcome: .None, superseded_by: .None },
         history: [
             Receipt { event: creation, decision: .Pending },
             Receipt { event: confirmation, decision: .Confirmed },

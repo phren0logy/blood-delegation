@@ -125,6 +125,90 @@ test "cancel after completion preserves outcome" {
     assert done.outcome == .Some("mix-a")
 }
 
+test "revision before creation blocks the delayed original" {
+    let notice = event("revise", .Supersede { replacement_key: "studio/loop-b" })
+    let step = decide(begin(request()), notice, 1, .None)
+    assert step.mode == .Fresh && step.decision == .Superseded && step.action == .None
+    assert step.state.superseded_by == .Some("studio/loop-b")
+    assert status(step.state, request()) == .Some(Phase.Superseded)
+    assert_replay_and_conflict(step.state, notice, .Superseded)
+    let late = decide(step.state, event("start", .Create(facts(true))), 2, .None)
+    assert late.decision == .Closed
+    assert late.state == step.state && late.action == .None
+    let changed = request()
+    changed.binding = "mix/2:left@tone,right@tone"
+    assert status(step.state, changed).is_none()
+}
+
+test "revision requires authority and a distinct key and cannot redirect a saved link" {
+    let original = begin(request())
+    let notice = event("revise", .Supersede { replacement_key: "studio/loop-b" })
+    let denied = notice.clone()
+    denied.authorized = false
+    let refusal = decide(original, denied, 0, .None)
+    assert refusal.decision == .Unauthorized && refusal.state == original && refusal.action == .None
+    let wrong = notice.clone()
+    wrong.request.binding = "mix/2:left@tone,right@tone"
+    let mismatch = decide(original, wrong, 0, .None)
+    assert mismatch.mode == .Conflict && mismatch.state == original && mismatch.action == .None
+    for key in ["", "studio/loop"] {
+        let invalid = event("bad", .Supersede { replacement_key: key.clone() })
+        let rejected = decide(original, invalid, 0, .None)
+        assert rejected.decision == .Conflict && rejected.state == original && rejected.action == .None
+    }
+    let closed = run(original, "revise", notice.command, 1, .Superseded)
+    let other = event("revise", .Supersede { replacement_key: "studio/loop-c" })
+    let saved = Receipt { event: notice, decision: .Superseded }
+    let conflict = decide(closed, other, 2, .Some(saved))
+    assert conflict.mode == .Conflict && conflict.state == closed && conflict.action == .None
+    assert run(closed, "other", other.command, 3, .Closed) == closed
+}
+
+test "revision stops pending and claimed work before readiness or dispatch" {
+    let pending = run(begin(request()), "start", .Create(facts(false)), 0, .Pending)
+    let notice = event("revise", .Supersede { replacement_key: "studio/loop-b" })
+    let stopped = decide(pending, notice, 1, .None)
+    assert stopped.decision == .Superseded && stopped.action == .Stop
+    assert status(stopped.state, request()) == .Some(Phase.Superseded)
+    assert run(stopped.state, "ready", .Ready(facts(true)), 2, .Closed) == stopped.state
+    let ready = run(pending, "ready", .Ready(facts(true)), 1, .Confirmed)
+    let offered = run(ready, "offer", offer(10), 2, .Offered)
+    let claimed = run(offered, "claim", .ClaimOffer(claim(1)), 3, .Claimed)
+    let closed = run(claimed, "revise", notice.command, 4, .Superseded)
+    assert run(closed, "send", .Dispatch(claim(1)), 5, .Closed) == closed
+    assert run(closed, "another", offer(15), 5, .Closed) == closed
+}
+
+test "revision after cutoff stops a prior dispatch and retains late evidence" {
+    let sent = dispatched()
+    let notice = event("revise", .Supersede { replacement_key: "studio/loop-b" })
+    let stopped = decide(sent, notice, 20, .None)
+    assert stopped.decision == .Superseded && stopped.action == .Stop
+    assert status(stopped.state, request()) == .Some(Phase.Superseded)
+    assert stopped.state.assignment == sent.assignment && stopped.state.outcome.is_none()
+    assert_replay_and_conflict(stopped.state, notice, .Superseded)
+    assert_replay_and_conflict(stopped.state, event("send", .Dispatch(claim(2))), .Dispatched)
+    let delivery = event("late", .Finish(report()))
+    let late = decide(stopped.state, delivery, 21, .None)
+    assert late.decision == .Closed && late.report == .Some(report())
+    assert late.state == stopped.state && late.action == .None
+    assert_replay_and_conflict(late.state, delivery, .Closed)
+}
+
+test "revision after completion retains committed history" {
+    let delivery = event("result", .Finish(report()))
+    let done = run(dispatched(), "result", delivery.command, 9, .Accepted)
+    let notice = event("revise", .Supersede { replacement_key: "studio/loop-b" })
+    let revised = decide(done, notice, 10, .None)
+    assert revised.decision == .Superseded && revised.action == .None
+    let historical = revised.state
+    assert historical == State { superseded_by: .Some("studio/loop-b"), ..done }
+    assert_replay_and_conflict(historical, delivery, .Accepted)
+    let late = decide(historical, event("late", .Finish(report())), 11, .None)
+    assert late.decision == .Closed && late.report == .Some(report())
+    assert late.state == historical && late.action == .None
+}
+
 test "missing facts wait and a final decline cannot advance" {
     let missing = Inputs { verified: false, held: true, plan_ready: true }
     let s = run(begin(request()), "start", .Create(missing), 0, .Pending)
@@ -214,7 +298,7 @@ priv fn restore_mix(saved: Option<Records>, after_dispatch: bool) -> Option<Stat
     if rows.history != expected { return .None }
     .Some(State {
         request: rows.request.clone(), phase: rows.phase,
-        assignment: rows.assignment.clone(), outcome: .None,
+        assignment: rows.assignment.clone(), outcome: .None, superseded_by: .None,
     })
 }
 
