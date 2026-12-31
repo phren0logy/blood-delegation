@@ -1,34 +1,58 @@
 # Delegation
 
-Pure Blood rules for one work record. The caller owns the durable history,
-time, authentication, verification and all external actions.
+Delegation is a [Blood](https://github.com/anomalyco/blood) library that
+helps an app assign a job to a worker and decide what can happen next.
+It tracks who claimed the job, when the assignment expires and whether
+a result has arrived.
+
+Suppose you order a poster. The print shop confirms your order, but
+the reply never reaches you. When you check order 42, the app uses
+Delegation to look up its status. You can see that the shop accepted
+the order without placing a second one.
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/delegation.png">
+  <img src="docs/media/delegation.gif" width="960" alt="The reply gets lost. Order 42 is confirmed and one poster is waiting to print.">
+</picture>
+
+[Open the silent GIF (12 seconds)](docs/media/delegation.gif?raw=true) · [Still image](docs/media/delegation.png) · [Walk through recovery](#recovering-a-lost-reply)
+
+Your app saves the history, supplies the time, checks identities and
+verifies results. It also sends messages and runs the work. Delegation
+applies the rules to one job at a time, entirely in memory.
 
 ## Integration
 
-1. Look up the authenticated requester and work ID as one `Request.key`.
-   Use an unambiguous immutable encoding for `binding` that includes the
-   coordinator, operation and version, options, target revision, ordered
-   occurrences with exact regions, lengths, digests and dependencies.
-   Keep routes separate. Supply the work cutoff in integer ticks.
-2. For known work call `delegation.status(state, request)`. Return the
-   phase and any `state.outcome` on a match. None means conflict. This
-   read creates no event. Use `delegation.begin(request)` only after
-   establishing absence and checking for supersession. Wait on uncertain
-   history. The New state is provisional until Create succeeds.
-3. For internal events call `delegation.decide(state, event, now, saved)`.
-   Use monotonic ticks and supply the original authenticated Event with
-   its authorization and verification facts. Look up the Receipt by event
-   ID in this work's history. Pass None only for an unseen ID. The current
-   time is evaluation context and may differ at replay.
-4. For a Fresh step atomically save `step.state`, the original Event and
-   `step.decision` as a Receipt, associated evidence and proposed action
-   under a version and ownership check. Include refusals in the log.
-   Reload and retry on contention. Replay returns the historical decision
-   with current state and no action. Conflict leaves the original intact.
-   Check current access before returning information to a caller.
-5. Only perform proposed actions after commit. Recheck authority, cutoffs
-   and the current assignment before sending. The caller delivers offers,
-   records claims, propagates stops and fences obsolete sends.
+1. **Identify the job.** Combine the authenticated requester and work ID
+   into one `Request.key`. Encode the exact job in `binding` so two
+   different jobs cannot share the same description. Include the coordinator,
+   operation and version, options, target revision, and each input in order
+   with its exact region, length, digest and dependencies. Keep this value
+   fixed. Store routes separately. Give the cutoff in integer ticks.
+2. **Look up the job first.** For a known key, call
+   `delegation.status(state, request)`. A match gives you the current phase.
+   Read any result from `state.outcome`. A return value of `None` means the
+   request conflicts with the saved job. This lookup creates no event.
+   If history is uncertain, wait. Call `delegation.begin(request)` only
+   after you know the key is absent and no newer request has replaced it.
+   The job stays provisional until `Create` succeeds.
+3. **Check each event.** Find its saved `Receipt` by event ID in this job's
+   history. Pass `None` only if the ID is new. Call
+   `delegation.decide(state, event, now, saved)` with the original
+   authenticated event, including its authorization and verification facts.
+   Use a monotonic clock for `now`. It can advance between retries.
+4. **Save the decision.** For a `Fresh` step, check the version and owner
+   and save everything in one transaction. Include `step.state`, a
+   `Receipt` containing the original event and `step.decision`, the evidence
+   and the proposed action. Save refusals too. If another writer got there
+   first, reload and retry. `Replay` gives you the old decision with the
+   current state and no new action. `Conflict` leaves the original intact.
+5. **Act only after the save succeeds.** Check access before sharing a
+   result. Recheck permission, deadlines and the current assignment before
+   sending anything. Your app delivers offers, records claims, forwards
+   stop requests and prevents outdated messages from going out.
+
+### When to confirm, dispatch or accept a result
 
 Create and Ready take aggregate Inputs for the entire request. Confirm
 only when every input is verified and independently held for the required
