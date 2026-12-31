@@ -15,3 +15,14 @@ Use Blood for implementation and tests. Use invented material only.
 Demonstrate a failing case before fixing it. Keep failing seeds and
 check unchanged state on refusal. Run `blood check`, `blood test` and
 `blood lint` before committing. Record compiler, checks and limitations.
+
+## Development privacy
+
+Use independently invented examples only. Never search, open or process
+real or scrubbed material, private run artifacts or blind evaluation sets
+in a development session. Scope searches to known project files. Keep
+these materials out of every checkout, including ignored folders, and
+out of diagnostics, agent conversations, handoffs and tickets. If you
+encounter them, stop the affected work, quote nothing and notify the
+owner privately with only the kind of location. Never include paths,
+identifiers or excerpts.
