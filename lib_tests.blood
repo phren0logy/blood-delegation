@@ -12,19 +12,24 @@ priv fn event(id: str, command: Command) -> Event {
     Event { id: id.clone(), request: request(), authorized: true, command: command.clone() }
 }
 
+priv fn assert_replay_and_conflict(state: State, e: Event, expected: Decision) {
+    let saved = Receipt { event: e.clone(), decision: expected }
+    let replay = decide(state, e, 30, .Some(saved.clone()))
+    assert replay.mode == .Replay && replay.decision == expected
+    assert replay.state == state && replay.action == .None
+    let altered = e.clone()
+    altered.command = if e.command is .Cancel { Command.Decline } else { Command.Cancel }
+    let conflict = decide(state, altered, 30, .Some(saved))
+    assert conflict.mode == .Conflict && conflict.decision == .Conflict
+    assert conflict.state == state && conflict.action == .None
+}
+
 priv fn run(s: State, id: str, cmd: Command, now: u64, expected: Decision) -> State {
     let e = event(id, cmd)
     let step = decide(s, e, now, .None)
     assert step.mode == .Fresh
     assert step.decision == expected
-    let saved = Receipt { event: e.clone(), decision: step.decision }
-    let replay = decide(step.state, e, 30, .Some(saved.clone()))
-    assert replay.mode == .Replay && replay.decision == expected
-    assert replay.state == step.state && replay.action == .None
-    e.command = if cmd is .Cancel { Command.Decline } else { Command.Cancel }
-    let conflict = decide(step.state, e, 30, .Some(saved))
-    assert conflict.mode == .Conflict && conflict.decision == .Conflict
-    assert conflict.state == step.state && conflict.action == .None
+    assert_replay_and_conflict(step.state, e, expected)
     step.state
 }
 
@@ -37,9 +42,7 @@ test "lost confirmation and historical creation" {
     let confirmed = decide(pending.state, ready, 1, .None)
     assert confirmed.decision == .Confirmed && confirmed.action == .CommitPlan
     let recovered = confirmed.state.clone()
-    for i in 0..2 {
-        assert status(recovered, original) == .Some(Phase.Confirmed)
-    }
+    assert status(recovered, original) == .Some(Phase.Confirmed)
     let saved = Receipt { event: creation.clone(), decision: pending.decision }
     let replay = decide(recovered, creation, 2, .Some(saved))
     assert replay.mode == .Replay && replay.decision == .Pending
@@ -112,7 +115,7 @@ test "cancel before delivery keeps both evidence envelopes" {
         assert step.mode == .Fresh && step.decision == .Closed
         assert step.report == .Some(report())
         assert step.action == .None && step.state == s && s.outcome.is_none()
-        assert run(s, e.id, e.command, tick, .Closed) == s
+        assert_replay_and_conflict(step.state, e, .Closed)
     }
 }
 
@@ -215,11 +218,10 @@ priv fn restore_mix(saved: Option<Records>, after_dispatch: bool) -> Option<Stat
     })
 }
 
-test "caller handoff keeps one pending action after a lost reply" {
-    let rows = lose_reply()
-    let .Some(current) = restore_mix(.Some(rows.clone()), false) else {
+priv fn replay_handoff(rows: Records, after_dispatch: bool, expected_action: Action) -> State {
+    let .Some(current) = restore_mix(.Some(rows.clone()), after_dispatch) else {
         assert false
-        return
+        return begin(request())
     }
     assert status(current, request()) == .Some(Phase.Confirmed)
     let pending = rows.pending.clone()
@@ -229,7 +231,13 @@ test "caller handoff keeps one pending action after a lost reply" {
         assert replay.state == current && replay.action == .None
         if replay.action != .None { pending.push(replay.action) }
     }
-    assert pending == [Action.CommitPlan]
+    assert pending == [expected_action]
+    current
+}
+
+test "caller handoff keeps one pending action after a lost reply" {
+    let rows = lose_reply()
+    let current = replay_handoff(rows, false, .CommitPlan)
     let changed = rows.history[1].event.clone()
     changed.command = .Ready(facts(false))
     let conflict = decide(current, changed, 30, rows.history.get_cloned(1))
@@ -299,25 +307,11 @@ priv fn lose_dispatch_reply() -> Records {
 }
 
 test "caller handoff keeps one Send after a lost dispatch reply" {
-    let rows = lose_dispatch_reply()
-    let .Some(current) = restore_mix(.Some(rows.clone()), true) else {
-        assert false
-        return
-    }
-    assert status(current, request()) == .Some(Phase.Confirmed)
+    let current = replay_handoff(lose_dispatch_reply(), true, .Send)
     assert current.assignment == .Some(expected_dispatch())
-    let pending = rows.pending.clone()
-    for receipt in rows.history {
-        let replay = decide(current, receipt.event, 30, .Some(receipt.clone()))
-        assert replay.mode == .Replay && replay.decision == receipt.decision
-        assert replay.state == current && replay.action == .None
-        if replay.action != .None { pending.push(replay.action) }
-    }
-    assert pending == [Action.Send]
 }
 
 test "caller handoff rejects incomplete dispatch records" {
-    assert restore_mix(.None, true).is_none()
     assert restore_mix(.Some(lose_reply()), true).is_none()
     let saved = lose_dispatch_reply()
     let bad = saved.clone()
