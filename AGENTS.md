@@ -13,7 +13,7 @@ Leave explicit compiler upgrades to the coordinator in a separate commit.
 
 Use Blood for implementation and tests. Use invented material only.
 Demonstrate a failing case before fixing it. Keep failing seeds and
-check unchanged state on refusal. Run `blood check`, `blood test` and
+check unchanged state on refusal. For code changes run `blood check`, `blood test` and
 `blood lint` before committing. Record compiler, checks and limitations.
 
 ## Before writing Blood code
@@ -41,3 +41,12 @@ out of diagnostics, agent conversations, handoffs and tickets. If you
 encounter them, stop the affected work, quote nothing and notify the
 owner privately with only the kind of location. Never include paths,
 identifiers or excerpts.
+
+## Documentation and skills
+
+For ordinary prose and skill instructions alone, skip implementation
+checks, clean builds and test suites. Review changed commands, paths and
+claims against their sources. Keep documentation-specific checks.
+Treat executable examples, generated inputs, dependencies and changes
+to how checks run according to the behavior they affect. For mixed edits,
+apply the implementation rules to the affected code.

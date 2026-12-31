@@ -16,3 +16,23 @@ Return the current status for a repeated work submission and the saved decision 
 
 Test the successful path, interruption and replay. Keep deterministic rules
 independent of the host. Never contact a paid service for a test.
+
+## Choose checks by risk
+
+For prose or skill instructions alone, follow the documentation rule in
+[AGENTS.md](../../../AGENTS.md). For code, name the failure first.
+
+Use the VM to replay duplicate and out-of-order events against the pure
+state machine. Check the returned decision and retained evidence. Leave
+claims about persistence to the caller that owns storage.
+
+Use the pinned release skill and `blood guide testing` for current syntax.
+Inspect callers and preview selection with `blood test TARGET --list`
+when scope is unclear. Widen to `--all-reaching` for indirect callers.
+Check how many tests executed. Replay a failing seed or token before
+expanding the run. Record proof bounds and whether the case was reached.
+A sample or inconclusive result cannot establish a proof.
+
+When a required run is slow, use `--slowest` or phase profiling on that
+run. Reuse evidence only for matching inputs, compiler, dependencies and
+assumptions. Give the required combined checks one owner.
