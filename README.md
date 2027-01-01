@@ -42,8 +42,10 @@ applies the rules to one job at a time, entirely in memory.
    no newer request has replaced it.
    A new job stays provisional until `Create` succeeds. A revision notice
    can close it before that happens.
-3. **Check each event.** Find its saved `Receipt` by event ID in this job's
-   history. Pass `None` only if the ID is new. Call
+3. **Check each event.** To [read a past decision](#read-a-past-decision),
+   use `delegation.lookup_event(state, event, history)`. To process an event,
+   supply its unique saved `Receipt` from this job's history or pass `None`
+   only if you have confirmed the ID is new. Call
    `delegation.decide(state, event, now, saved)` with the original
    authenticated event, including its authorization and verification facts.
    Use a monotonic clock for `now`. It can advance between retries.
@@ -57,6 +59,26 @@ applies the rules to one job at a time, entirely in memory.
    result. Recheck permission, deadlines and the current assignment before
    sending anything. Your app delivers offers, records claims, forwards
    stop requests and prevents outdated messages from going out.
+
+### Read a past decision
+
+Check read permission first. Read the current state and trusted receipts
+for one job from the same snapshot. If you cannot establish that the
+history is complete and continuous, wait. Pass the original event,
+including the original authorization and verification facts, to
+`delegation.lookup_event(state, event, history)`.
+
+- `Recorded(decision)` returns the decision for one exact match. Even
+  `Recorded(Unauthorized)` is a saved answer.
+- `Unknown` means the ID is missing from these receipts. The query never
+  processes the event. For a lost reply, wait for evidence before retrying.
+- `Refused` gives no answer. Check the request, changed event content or
+  duplicate IDs before proceeding. Even identical duplicates are ambiguous.
+
+For example, a worker claims offer 1 and loses the reply. The offer expires
+without dispatch and the same worker receives offer 2. Looking up the first
+claim returns `Recorded(Claimed)`. Offer 2 stays open and unclaimed. The
+lookup grants no permission to dispatch either offer.
 
 ### When to confirm, dispatch or accept a result
 

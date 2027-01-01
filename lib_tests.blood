@@ -64,6 +64,75 @@ priv fn claim(number: u64) -> Claim {
     Claim { number, worker: "speaker" }
 }
 
+test "event lookup recovers a lost claim after expiry without dispatching its replacement" {
+    let create = event("open", .Create(facts(true)))
+    let job = decide(begin(request()), create, 0, .None)
+    assert job.decision == .Confirmed
+    let first = event("short", .Offer { worker: "speaker", cutoff: 7, overlap_safe: false })
+    let offered = decide(job.state, first, 1, .None)
+    assert offered.decision == .Offered
+    let history: Vec<Receipt> = [
+        Receipt { event: create, decision: job.decision },
+        Receipt { event: first, decision: offered.decision },
+    ]
+    let take = event("reserve", .ClaimOffer(claim(1)))
+    let before = offered.state.clone()
+    assert lookup_event(offered.state, take, history) == .Unknown
+    assert offered.state == before
+
+    let claimed = decide(offered.state, take, 2, .None)
+    assert claimed.decision == .Claimed && claimed.action == .None
+    history.push(Receipt { event: take.clone(), decision: claimed.decision })
+    // The reply is lost. The first offer expires without a dispatch.
+    let second = event("long", .Offer { worker: "speaker", cutoff: 18, overlap_safe: false })
+    let current = decide(claimed.state, second, 8, .None)
+    assert current.decision == .Offered
+    history.push(Receipt { event: second, decision: current.decision })
+    let saved = current.state.clone()
+    assert lookup_event(current.state, take, history) == .Recorded(Decision.Claimed)
+    assert current.state == saved
+    assert current.state.assignment == .Some(Assignment { number: 2, worker: "speaker", cutoff: 18, stage: .Offered })
+    let stale = decide(current.state, event("send-old", .Dispatch(claim(1))), 9, .None)
+    assert stale.decision == .WrongClaim && stale.action == .None && stale.state == saved
+    let early = decide(current.state, event("send-new", .Dispatch(claim(2))), 9, .None)
+    assert early.decision == .OutOfOrder && early.action == .None && early.state == saved
+}
+
+test "event lookup distinguishes a saved refusal from changed facts or another request" {
+    let state = begin(request())
+    let original = event("denied", .Create(facts(true)))
+    original.authorized = false
+    let denied = decide(state, original, 0, .None)
+    assert denied.decision == .Unauthorized && denied.state == state
+    let history = [Receipt { event: original.clone(), decision: denied.decision }]
+    assert lookup_event(state, original, history) == .Recorded(Decision.Unauthorized)
+    let changed = original.clone()
+    changed.authorized = true
+    assert lookup_event(state, changed, history) == .Refused
+    changed = original.clone()
+    changed.command = .Create(facts(false))
+    assert lookup_event(state, changed, history) == .Refused
+    let other = request()
+    other.binding = "mix/2:solo@bell"
+    assert lookup_event(begin(other), original, history) == .Refused
+    assert lookup_event(begin(other), original, []) == .Refused
+    changed = original.clone()
+    changed.request = other
+    assert lookup_event(begin(changed.request), changed, history) == .Refused
+    assert state == begin(request())
+}
+
+test "event lookup refuses duplicate IDs even when both receipts agree" {
+    let state = begin(request())
+    let original = event("pair", .Create(facts(true)))
+    let saved = Receipt { event: original.clone(), decision: .Confirmed }
+    let different = Receipt { event: event("pair", .Create(facts(false))), decision: .Pending }
+    assert lookup_event(state, original, [saved.clone(), saved.clone()]) == .Refused
+    assert lookup_event(state, original, [saved.clone(), different.clone()]) == .Refused
+    assert lookup_event(state, original, [different, saved]) == .Refused
+    assert state == begin(request())
+}
+
 priv fn dispatched() -> State {
     let s = run(begin(request()), "start", .Create(facts(true)), 0, .Confirmed)
     s = run(s, "first", offer(10), 0, .Offered)

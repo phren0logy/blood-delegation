@@ -83,6 +83,23 @@ pub enum Decision {
 pub struct Receipt { event: Event, decision: Decision }
 
 @derive(Copy, Eq)
+pub enum EventLookup { Unknown, Refused, Recorded(Decision) }
+
+/// Read one historical decision, including a recorded refusal. The caller checks
+/// read access and supplies trusted receipts from the same job and snapshot.
+/// Unknown means the ID was absent from these receipts. No result authorizes work.
+pub fn lookup_event(state: State, event: Event, history: [Receipt]) -> EventLookup {
+    if state.request != event.request { return .Refused }
+    let result = EventLookup.Unknown
+    for receipt in history {
+        if receipt.event.id != event.id { continue }
+        if result != .Unknown || receipt.event != event { return .Refused }
+        result = .Recorded(receipt.decision)
+    }
+    result
+}
+
+@derive(Copy, Eq)
 pub enum Action { None, CommitPlan, Send, Stop, SaveOutcome }
 
 @derive(Copy, Eq)
