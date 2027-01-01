@@ -924,3 +924,109 @@ test "accepted finish ID survives supersession as a historical failure" {
     assert revised.state.outcome == .Some(Outcome.Failure("muted-track"))
     assert accepted_finish_id(rows.request, revised.state, history) == .Some("silent")
 }
+
+priv fn reverse_mix() -> OfflineRevision {
+    let replacement = Request { key: "studio/reverse", binding: "mix/2:right@tone,left@tone", cutoff: 40 }
+    let notice = event("swap", .Supersede { replacement_key: replacement.key.clone() })
+    OfflineRevision { original: request(), replacement, notice }
+}
+
+priv fn record_notice(before: State, notice: Event) -> NoticeEvidence {
+    let step = decide(before, notice, 12, .None)
+    assert step.mode == .Fresh && step.decision == .Superseded && step.action == .None
+    NoticeEvidence { original: step.state, receipts: [Receipt { event: notice.clone(), decision: step.decision }] }
+}
+
+priv fn pending_mix(work: Request) -> State {
+    let create = Event { id: "remix", request: work.clone(), authorized: true, command: .Create(facts(false)) }
+    let step = decide(begin(work), create, 13, .None)
+    assert step.decision == .Pending && step.action == .None
+    assert history_agrees(work, step.state, [timed(13, create, step.decision)])
+    step.state
+}
+
+test "offline revision needs the original reply even with a pending replacement" {
+    let rows = lose_dispatch_reply()
+    // The caller delivered the original Send before the mix arrived.
+    let finish = event("blend", .Finish(Report { claimant: claim(1), ..report() }))
+    let done = decide(reopen_dispatch(rows), finish, 9, .None)
+    assert done.decision == .Accepted && done.action == .SaveOutcome
+    let history = dispatch_ticks(rows)
+    history.push(timed(9, finish, done.decision))
+
+    // The editor swapped the clips offline before collecting the first mix.
+    let edit = reverse_mix()
+    assert accepted_finish_id(edit.original, done.state, history) == .Some("blend")
+    assert done.state.outcome == .Some(Outcome.Deliverable("mix-a")) && done.state.superseded_by.is_none()
+    let before = NoticeEvidence { original: done.state.clone(), receipts: [row.receipt.clone() for row in history] }
+    assert inspect_revision(edit, .Some(before), .None) == .ReconcileOriginal
+
+    let reply = record_notice(done.state, edit.notice)
+    let receipt = reply.receipts[0]
+    history.push(TimedReceipt { tick: 12, receipt: receipt.clone() })
+    let saved = NoticeEvidence { original: reply.original.clone(), receipts: [row.receipt.clone() for row in history] }
+
+    let pending = pending_mix(edit.replacement)
+    let original_copy = saved.clone()
+    let pending_copy = pending.clone()
+    for _ in 0..2 {
+        // The coordinator saved both jobs. Only the replacement is visible until the reply arrives.
+        assert inspect_revision(edit, .None, .Some(pending.clone())) == .ReconcileOriginal
+        assert inspect_revision(edit, .Some(reply.clone()), .Some(pending.clone())) == .AwaitConfirmation
+        assert inspect_revision(edit, .Some(saved.clone()), .Some(pending.clone())) == .AwaitConfirmation
+    }
+    let retry = decide(saved.original, edit.notice, 14, .Some(receipt.clone()))
+    assert retry.mode == .Replay && retry.decision == .Superseded
+    assert retry.action == .None && retry.state == saved.original
+    assert saved == original_copy && pending == pending_copy
+
+    let ready = Event { id: "held", request: edit.replacement.clone(), authorized: true, command: .Ready(facts(true)) }
+    let confirmed = decide(pending, ready, 15, .None)
+    assert confirmed.decision == .Confirmed && confirmed.action == .CommitPlan
+    assert inspect_revision(edit, .None, .Some(confirmed.state.clone())) == .ReconcileOriginal
+    assert inspect_revision(edit, .Some(saved.clone()), .Some(confirmed.state.clone())) == .ReplacementConfirmed
+    assert_replay_and_conflict(confirmed.state, ready, .Confirmed)
+    assert accepted_finish_id(edit.original, saved.original, history) == .Some("blend")
+    assert saved.original.outcome == .Some(Outcome.Deliverable("mix-a"))
+}
+
+test "offline revision checks the exact notice and the original link" {
+    let edit = reverse_mix()
+    let done = run(dispatched(), "blend", .Finish(report()), 9, .Accepted)
+    let pending: Option<State> = .Some(pending_mix(edit.replacement))
+    let other = event("swap", .Supersede { replacement_key: "studio/solo" })
+    let conflict = record_notice(done, other)
+    assert inspect_revision(edit, .Some(conflict.clone()), pending) == .Review
+    let wrong_target = OfflineRevision { notice: other, ..edit.clone() }
+    assert inspect_revision(wrong_target, .Some(conflict), pending) == .Review
+    let wrong_original = OfflineRevision { original: Request { cutoff: 21, ..request() }, ..edit.clone() }
+    let reply = record_notice(done, edit.notice)
+    assert inspect_revision(wrong_original, .Some(reply.clone()), pending) == .Review
+
+    // The link alone cannot answer a query for a different event ID.
+    let separate = Event { id: "other", ..edit.notice.clone() }
+    let linked = record_notice(done, separate)
+    assert inspect_revision(edit, .Some(linked), pending) == .ReconcileOriginal
+    // Both records are genuine, but the state predates the acknowledgment.
+    let mixed = reply
+    mixed.original = done
+    assert inspect_revision(edit, .Some(mixed), pending) == .Review
+}
+
+test "offline revision requires the intended replacement to be current" {
+    let edit = reverse_mix()
+    let done = run(dispatched(), "blend", .Finish(report()), 9, .Accepted)
+    let reply: Option<NoticeEvidence> = .Some(record_notice(done, edit.notice))
+    assert inspect_revision(edit, reply, .None) == .CheckReplacement
+    let other = Request { binding: "mix/2:solo@tone", ..edit.replacement.clone() }
+    assert inspect_revision(edit, reply, .Some(pending_mix(other))) == .Review
+    let pending = pending_mix(edit.replacement)
+    let next = Event {
+        id: "trim", request: edit.replacement.clone(), authorized: true,
+        command: .Supersede { replacement_key: "studio/trimmed" },
+    }
+    let closed = decide(pending, next, 14, .None)
+    assert closed.decision == .Superseded && closed.action == .Stop
+    assert inspect_revision(edit, reply, .Some(closed.state.clone())) == .Review
+    assert_replay_and_conflict(closed.state, next, .Superseded)
+}

@@ -1,0 +1,39 @@
+namespace delegation
+
+// Saved locally before reconnecting. The old mix is already excluded.
+priv struct OfflineRevision { original: Request, replacement: Request, notice: Event }
+
+// Only evidence received from the original coordinator. Pair its current
+// state with the exact acknowledgment or the receipts from a trusted lookup.
+@derive(Eq)
+priv struct NoticeEvidence { original: State, receipts: Vec<Receipt> }
+
+@derive(Copy, Eq)
+priv enum RevisionStatus {
+    ReconcileOriginal
+    CheckReplacement
+    AwaitConfirmation
+    ReplacementConfirmed
+    Review
+}
+
+priv fn inspect_revision(edit: OfflineRevision, received: Option<NoticeEvidence>,
+    replacement: Option<State>) -> RevisionStatus {
+    let .Supersede { replacement_key } = edit.notice.command else { return .Review }
+    if edit.notice.request != edit.original || !edit.notice.authorized ||
+        replacement_key != edit.replacement.key { return .Review }
+    let .Some(reply) = received else { return .ReconcileOriginal }
+    match lookup_event(reply.original, edit.notice, reply.receipts) {
+        .Unknown => return .ReconcileOriginal,
+        .Recorded(.Superseded) => {},
+        _ => return .Review,
+    }
+    if reply.original.superseded_by != .Some(replacement_key.clone()) { return .Review }
+    let .Some(current) = replacement else { return .CheckReplacement }
+    if current.superseded_by.is_some() { return .Review }
+    match status(current, edit.replacement) {
+        .Some(.Pending) => .AwaitConfirmation,
+        .Some(.Confirmed) => .ReplacementConfirmed,
+        _ => .Review,
+    }
+}

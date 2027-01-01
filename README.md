@@ -279,9 +279,9 @@ verified report matches the dispatched worker, assignment number and
 recorded outcome. Send discrepancies for review. Check `superseded_by`
 even if the phase still reads `Finished`. A replacement key means the
 outcome belongs to the previous work. Keep its acceptance as history and
-look up the replacement under its own request. A current `Deliverable`
-can proceed to access and revision checks for collection. A current
-`Failure` ends the lookup without a file to collect.
+[check the replacement](#recover-an-offline-revision) under its own request.
+A current `Deliverable` can proceed to access and revision checks for
+collection. A current `Failure` ends the lookup without a file to collect.
 
 Run `blood test -k "caller completion recovery" --engine vm` for the
 in-memory example. It recovers both outcome variants after the reply is
@@ -291,3 +291,33 @@ that missing or inconsistent evidence cannot release a result.
 The [fresh-process examples](docs/handoff.md) reopen a confirmation and
 a pending dispatch. The app must test durable storage, atomic commits
 and delivery of the original actions.
+
+### Recover an offline revision
+
+An editor swaps two clips offline before collecting a mix. Exclude the old
+mix locally as soon as the editor saves the change. Keep both exact requests
+and the original `Supersede` event. Even before the coordinator hears about
+the edit, the accepted `Finish` event `blend` and its result `mix-a` count
+only as history.
+
+1. If the notice reply is lost, reconcile with the original coordinator.
+   Seeing the new job in `Pending` tells you nothing about that reply.
+   [Look up the exact event](#read-a-past-decision) or retry the identical
+   notice with the same ID, original request, authorization and replacement
+   key. The coordinator checks its saved receipts first. A replay returns
+   the saved decision without repeating an action.
+2. Require a trusted acknowledgment for that exact notice or an authoritative
+   lookup returning `Recorded(Superseded)`. Check that the original job's
+   `superseded_by` matches the intended key. With the same two saved jobs,
+   receiving this evidence changes the next step to checking the replacement.
+3. Call `status` with the full replacement request you saved locally. Wait
+   while it is `Pending`. In this example only its own later `Ready` event
+   confirms it. If evidence is missing, keep waiting. Review a conflicting
+   target, a different binding under the same key or a further revision.
+
+Check read access and authority over both jobs independently. For each job
+verify snapshot freshness, generation and completeness before trusting the
+records. The [read-only caller](revision_trial.blood) grants no permission
+to spend, release a hold or collect a result. It cannot prove remote work
+stopped. Run the [tests](lib_tests.blood) with
+`blood test -k "offline revision" --engine vm`.
