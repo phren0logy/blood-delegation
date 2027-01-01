@@ -300,3 +300,15 @@ pub fn history_agrees(request: Request, saved: State, history: [TimedReceipt]) -
     }
     current == saved
 }
+
+/// Return the historical Finish event ID for a deliverable or failure, even after
+/// supersession. None means no acceptance or inconsistent records. The caller
+/// checks completeness, generation, original event content and current permission.
+pub fn accepted_finish_id(request: Request, saved: State, history: [TimedReceipt]) -> Option<str> {
+    if !history_agrees(request, saved, history) { return .None }
+    // Only Finish can record Accepted, and the first outcome closes that path.
+    for row in history {
+        if row.receipt.decision == .Accepted { return .Some(row.receipt.event.id.clone()) }
+    }
+    .None
+}

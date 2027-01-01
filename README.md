@@ -214,6 +214,24 @@ that left the state unchanged. Verify completeness, generation and clock
 continuity independently. For a [pending dispatch](docs/handoff.md#reopening-a-pending-dispatch),
 also verify the outstanding action and current permission before delivery.
 
+### Find the Finish event that established the outcome
+
+If you reopen a job without a `Finish` event ID, call
+`delegation.accepted_finish_id(request, saved, history)` with the same
+inputs as [the history check](#check-the-saved-history). It checks the
+whole history and returns the event ID whose decision was `Accepted`.
+For example, if `amber` was accepted and `blue` reported the same mix
+again, the answer is `amber`. Reverse their arrival order and the answer
+is `blue`, even though the saved state is identical. A later `Review`
+leaves the answer unchanged.
+
+Compare the ID with the event your app expected. If they differ, or if
+you get `None` (no acceptance or inconsistent records), wait and reconcile
+the evidence. Even a match is historical. Check the original event content,
+evidence, generation, continuity, outstanding action and current authority
+independently. A superseded job keeps its old acceptance. A `Failure`
+has no file to collect. This lookup issues no action or permission.
+
 ### Check a pending send
 
 Link each outstanding `Send` to its trusted, committed `Dispatch` receipt.

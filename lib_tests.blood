@@ -834,12 +834,17 @@ test "history agreement checks decisions even when refusals leave no trace in st
     assert state == begin(work) && history == [refusal, late]
 }
 
-test "history agreement follows commit order and compares the whole saved state" {
-    let rows = lose_dispatch_reply()
-    let current = reopen_dispatch(rows)
+priv fn dispatch_ticks(rows: Records) -> Vec<TimedReceipt> {
     let history = [TimedReceipt { tick: 8, receipt: r.clone() } for r in rows.history]
     history[0].tick = 0
     history[1].tick = 1
+    history
+}
+
+test "history agreement follows commit order and compares the whole saved state" {
+    let rows = lose_dispatch_reply()
+    let current = reopen_dispatch(rows)
+    let history = dispatch_ticks(rows)
     assert history_agrees(rows.request, current, history)
     let changed = current.clone()
     changed.superseded_by = .Some("another-loop")
@@ -849,4 +854,73 @@ test "history agreement follows commit order and compares the whole saved state"
     history[4] = before[3].clone()
     assert !history_agrees(rows.request, current, history)
     assert current == reopen_dispatch(rows)
+}
+
+priv fn timed(tick: u64, e: Event, decision: Decision) -> TimedReceipt {
+    TimedReceipt { tick, receipt: Receipt { event: e.clone(), decision } }
+}
+
+priv fn finish_in_order(first: Event, second: Event, other: Event) -> State {
+    let rows = lose_dispatch_reply()
+    let done = decide(reopen_dispatch(rows), first, 9, .None)
+    assert done.decision == .Accepted
+    let duplicate = decide(done.state, second, 10, .None)
+    assert duplicate.decision == .Duplicate && duplicate.state == done.state
+    let history = dispatch_ticks(rows)
+    history.push(timed(9, first, done.decision))
+    history.push(timed(10, second, duplicate.decision))
+    assert accepted_finish_id(rows.request, duplicate.state, history) == .Some(first.id.clone())
+    let review = decide(duplicate.state, other, 11, .None)
+    assert review.decision == .Review && review.state == done.state
+    history.push(timed(11, other, review.decision))
+    assert accepted_finish_id(rows.request, review.state, history) == .Some(first.id.clone())
+    review.state
+}
+
+test "accepted finish ID follows the decision when two reports give the same outcome" {
+    let mix = Report { claimant: claim(1), ..report() }
+    let copy = Report { id: "second-take", evidence: "tag|resend|012", ..mix.clone() }
+    let a = event("amber", .Finish(mix.clone()))
+    let b = event("blue", .Finish(copy))
+    let other = event("green", .Finish(Report { id: "remix", outcome: .Deliverable("mix-c"), ..mix }))
+    assert finish_in_order(a, b, other) == finish_in_order(b, a, other)
+}
+
+test "accepted finish ID requires consistent history for the original request" {
+    let rows = lose_dispatch_reply()
+    let sent = reopen_dispatch(rows)
+    let history = dispatch_ticks(rows)
+    assert history_agrees(rows.request, sent, history)
+    assert accepted_finish_id(rows.request, sent, history).is_none()
+    let result = Report { claimant: claim(1), ..report() }
+    let first = event("amber", .Finish(result.clone()))
+    let second = event("blue", .Finish(result))
+    let saved = decide(sent, first, 9, .None).state
+    let missing = history.clone()
+    missing.push(timed(10, second, .Duplicate))
+    assert accepted_finish_id(rows.request, saved, missing).is_none()
+    history.push(timed(9, first, .Accepted))
+    let changed = Request { binding: "mix/2", ..request() }
+    assert accepted_finish_id(changed, saved, history).is_none()
+    assert accepted_finish_id(rows.request, sent, history).is_none()
+    history.push(timed(10, second, .Accepted))
+    let before = history.clone()
+    assert accepted_finish_id(rows.request, saved, history).is_none()
+    assert history == before && saved == decide(sent, first, 9, .None).state
+}
+
+test "accepted finish ID survives supersession as a historical failure" {
+    let rows = lose_dispatch_reply()
+    let failure = Report { claimant: claim(1), outcome: .Failure("muted-track"), ..report() }
+    let finish = event("silent", .Finish(failure))
+    let done = decide(reopen_dispatch(rows), finish, 21, .None)
+    let history = dispatch_ticks(rows)
+    history.push(timed(21, finish, .Accepted))
+    assert accepted_finish_id(rows.request, done.state, history) == .Some("silent")
+    let revision = event("edit", .Supersede { replacement_key: "studio/coda" })
+    let revised = decide(done.state, revision, 22, .None)
+    history.push(timed(22, revision, .Superseded))
+    assert revised.state.superseded_by == .Some("studio/coda")
+    assert revised.state.outcome == .Some(Outcome.Failure("muted-track"))
+    assert accepted_finish_id(rows.request, revised.state, history) == .Some("silent")
 }
