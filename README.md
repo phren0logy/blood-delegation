@@ -156,6 +156,8 @@ in-memory example. It recovers both outcome variants after the reply is
 lost, including when a revision arrives before recovery. It also checks
 that missing or inconsistent evidence cannot release a result.
 
-These in-memory examples use one implementation. They exercise caller
-recovery without testing durable storage, atomic commits or exactly-once
-delivery.
+To try the same decision in a fresh process, run
+`blood test --offline --engine native -k "saved export"`.
+The [handoff example](docs/handoff.md#after-a-lost-finish-reply) shows
+which later records the caller must supply alongside the confirmation.
+The examples leave durable storage, atomic commits and delivery to the app.

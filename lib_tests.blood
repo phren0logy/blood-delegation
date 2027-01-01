@@ -501,10 +501,17 @@ priv fn recover_completion(state: State, delivery: Event, saved: Option<Receipt>
     if saved.is_none() { return .WaitForReceipt }
     let replay = decide(state, delivery, 30, saved)
     if replay.mode != .Replay || replay.decision != .Accepted { return .Review }
+    if replay.action != .None || replay.state != state { return .Review }
     let .Some(report) = replay.report else { return .Review }
+    let .Some(assignment) = state.assignment else { return .Review }
+    if !delivery.authorized || !report.verified || assignment.stage != .Dispatched { return .Review }
+    if !matches(assignment, report.claimant) { return .Review }
     let .Some(outcome) = state.outcome else { return .Review }
     if state.phase != .Finished || outcome != report.outcome { return .Review }
-    if state.superseded_by is .Some(key) { return .Superseded(key.clone()) }
+    if state.superseded_by is .Some(key) {
+        if key.is_empty() || key == state.request.key { return .Review }
+        return .Superseded(key.clone())
+    }
     .Recorded(outcome.clone())
 }
 
@@ -541,6 +548,8 @@ test "caller completion recovery waits for a receipt and refuses inconsistent re
     let changed = event("finish", .Finish(Report { evidence: "tag|changed|009", ..report() }))
     assert recover_completion(completion.state, changed, .Some(saved.clone())) == .Review
     assert recover_completion(current, delivery, .Some(saved.clone())) == .Review
+    let other_claim = State { assignment: .Some(expected_dispatch()), ..completion.state.clone() }
+    assert recover_completion(other_claim, delivery, .Some(saved.clone())) == .Review
     let inconsistent = State { outcome: .Some(Outcome.Failure("mix-a")), ..completion.state }
     assert recover_completion(inconsistent, delivery, .Some(saved)) == .Review
 }
