@@ -104,6 +104,35 @@ pub fn lookup_event(state: State, event: Event, history: [Receipt]) -> EventLook
 }
 
 @derive(Copy, Eq)
+pub enum ReportMatch { Current, Historical, Unknown, Refused }
+
+/// Correlate a report with its dispatch before deciding Finish. Authenticate the
+/// original request and dispatch ID independently of the destination. Supply
+/// trusted receipts and state from one job and generation. Keep all evidence,
+/// even on refusal. A match grants no authority and does not verify the outcome.
+pub fn match_report(state: State, original: Request, dispatch_id: str,
+    report: Report, history: [Receipt]) -> ReportMatch {
+    let dispatch = Event {
+        id: dispatch_id.clone(), request: original.clone(), authorized: true,
+        command: .Dispatch(report.claimant.clone()),
+    }
+    match lookup_event(state, dispatch, history) {
+        .Unknown => return .Unknown,
+        .Recorded(.Dispatched) => {},
+        _ => return .Refused,
+    }
+    let .Some(assignment) = state.assignment else { return .Refused }
+    // Only a higher number can replace the original dispatch, even for the same worker.
+    if assignment.number > report.claimant.number { return .Historical }
+    if !matches(assignment, report.claimant) || assignment.stage != .Dispatched { return .Refused }
+    match state.phase {
+        .Confirmed if state.superseded_by.is_none() && state.outcome.is_none() => .Current,
+        .Cancelled | .Finished | .Superseded => .Historical,
+        _ => .Refused,
+    }
+}
+
+@derive(Copy, Eq)
 pub enum SendEligibility { Eligible, InvalidReceipt, Obsolete, Expired, PermissionDenied }
 
 /// Check the trusted receipt linked to the caller's outstanding Send against

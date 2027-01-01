@@ -105,6 +105,34 @@ Authorization for assignments 1 and 2 alone does not cover assignment 3.
 Wait if the history or authority is uncertain. A `Dispatched` decision
 alone does not establish whether a send happened or remote execution stopped.
 
+### Match an incoming report
+
+Before creating a `Finish` event, keep the incoming report and its evidence,
+even if the match fails. Authenticate the original request and the
+`Dispatch` event ID echoed with the report. Never fill them in from the
+destination job. Keep `Report.id` and the `Finish` event ID separate from
+the dispatch ID.
+
+Check access and generation independently. Read the current state and
+trusted receipts for one job from the same complete snapshot. The query
+cannot distinguish identical copies of a store. Call
+`delegation.match_report(state, original, dispatch_id, report, history)`.
+
+- `Current` means one authorized, successful dispatch matches the exact
+  request, worker and assignment number, and that dispatch is still open.
+  If the assignment expires at tick 10, a send at 10 is too late, but a
+  verified report can still finish the job.
+- `Historical` means the dispatch matched, but the assignment has been
+  replaced or the job closed. A replacement counts even for the same worker.
+- `Unknown` means the dispatch ID is missing from these receipts. Wait for
+  evidence.
+- `Refused` means the evidence conflicts or fails to establish a successful
+  dispatch. Check the request, claimant and receipts, including repeated IDs.
+
+The query changes nothing and grants no permission. For either match,
+check authority and use the usual `Finish` rules for the decision, including
+late reports, duplicates and review. A historical match cannot add a result.
+
 Set `Report.outcome` to `Deliverable(reference)` for an immutable result
 manifest or `Failure(identity)` for a terminal failure. Set `verified` only
 after checking the manifest or confirming the failure. A missing reply

@@ -532,6 +532,105 @@ priv fn reopen_dispatch(saved: Records) -> State {
     current
 }
 
+test "report match separates jobs even when dispatch ID and claimant coincide" {
+    let saved = lose_dispatch_reply()
+    let current = reopen_dispatch(saved)
+    let incoming = Report { claimant: claim(1), ..report() }
+    let original = request()
+    let other = Request { binding: "mix/1:bell@noon", ..request() }
+    let destination = begin(other)
+    let history: Vec<Receipt> = []
+    for row in saved.history {
+        let e = Event { request: other.clone(), ..row.event.clone() }
+        let step = decide(destination, e, 8, .None)
+        assert step.decision == row.decision
+        history.push(Receipt { event: e, decision: step.decision })
+        destination = step.state
+    }
+    assert destination.assignment == current.assignment
+    let before = destination.clone()
+    assert match_report(destination, original, "send", incoming, history) == .Refused
+    assert match_report(destination, original, "send", incoming, saved.history) == .Refused
+    assert match_report(current, original, "send", incoming, history) == .Refused
+    let later = Request { cutoff: 21, ..request() }
+    assert match_report(current, later, "send", incoming, saved.history) == .Refused
+    assert destination == before && incoming == Report { claimant: claim(1), ..report() }
+    assert match_report(current, original, "send", incoming, saved.history) == .Current
+}
+
+test "report match survives expiry and leaves verification and duplicates to Finish" {
+    let saved = lose_dispatch_reply()
+    let current = reopen_dispatch(saved)
+    let incoming = Report { claimant: claim(1), ..report() }
+    let uncertain = Report { verified: false, ..incoming.clone() }
+    assert match_report(current, request(), "send", uncertain, saved.history) == .Current
+    assert_unchanged_report(current, "uncertain", uncertain, .Unverified)
+    assert send_eligibility(current, saved.history[4], 10, true) == .Expired
+    assert match_report(current, request(), "send", incoming, saved.history) == .Current
+    let delivery = event("finish", .Finish(incoming.clone()))
+    let done = decide(current, delivery, 10, .None)
+    assert done.decision == .Accepted && done.action == .SaveOutcome
+    assert done.report == .Some(incoming.clone()) && done.state.outcome == .Some(incoming.outcome.clone())
+    saved.history.push(Receipt { event: delivery, decision: done.decision })
+    assert match_report(done.state, request(), "send", incoming, saved.history) == .Historical
+    assert_unchanged_report(done.state, "duplicate", incoming, .Duplicate)
+    let changed = Report { outcome: .Failure("missing-tone"), ..incoming.clone() }
+    assert match_report(done.state, request(), "send", changed, saved.history) == .Historical
+    assert_unchanged_report(done.state, "different", changed, .Review)
+}
+
+test "report match retains the original dispatch after closure or safe replacement" {
+    let saved = lose_dispatch_reply()
+    let current = reopen_dispatch(saved)
+    let incoming = Report { claimant: claim(1), ..report() }
+    for change in [Command.Cancel, Command.Supersede { replacement_key: "studio/solo" }, offer(20)] {
+        let e = event("change", change)
+        let next = decide(current, e, 9, .None)
+        let history = saved.history.clone()
+        history.push(Receipt { event: e, decision: next.decision })
+        assert match_report(next.state, request(), "send", incoming, history) == .Historical
+        let late = decide(next.state, event("late", .Finish(incoming.clone())), 10, .None)
+        if change is .Offer { .. } {
+            assert next.decision == .Offered && late.decision == .WrongClaim
+            assert next.state.assignment == .Some(Assignment { worker: "speaker", number: 2, cutoff: 20, stage: .Offered })
+        } else {
+            assert next.decision is .Cancelled | .Superseded
+            assert late.decision == .Closed
+        }
+        assert late.report == .Some(incoming.clone()) && late.action == .None
+        assert late.state == next.state && late.state.outcome.is_none()
+    }
+}
+
+test "report match requires one successful authorized Dispatch for the exact claimant" {
+    let saved = lose_dispatch_reply()
+    let current = reopen_dispatch(saved)
+    let before = current.clone()
+    let incoming = Report { claimant: claim(1), ..report() }
+    assert match_report(current, request(), incoming.id, incoming, saved.history) == .Unknown
+    assert match_report(current, request(), "claim", incoming, saved.history) == .Refused
+    for claimant in [claim(2), Claim { worker: "monitor", number: 1 }] {
+        let changed = Report { claimant: claimant.clone(), ..incoming.clone() }
+        assert match_report(current, request(), "send", changed, saved.history) == .Refused
+    }
+    let history = saved.history.clone()
+    history.push(saved.history[4].clone())
+    assert match_report(current, request(), "send", incoming, history) == .Refused
+    history = saved.history.clone()
+    history[4].decision = .Expired
+    assert match_report(current, request(), "send", incoming, history) == .Refused
+    history[4].decision = .Dispatched
+    history[4].event.authorized = false
+    assert match_report(current, request(), "send", incoming, history) == .Refused
+    // A same-number contradiction is not evidence of replacement.
+    let inconsistent = current.clone()
+    inconsistent.assignment = .Some(Assignment { stage: .Claimed, ..expected_dispatch() })
+    assert match_report(inconsistent, request(), "send", incoming, saved.history) == .Refused
+    inconsistent.assignment = .Some(Assignment { worker: "monitor", ..expected_dispatch() })
+    assert match_report(inconsistent, request(), "send", incoming, saved.history) == .Refused
+    assert current == before && incoming == Report { claimant: claim(1), ..report() }
+}
+
 test "pending send checks current permission and time without changing replay" {
     let saved = lose_dispatch_reply()
     let current = reopen_dispatch(saved)
