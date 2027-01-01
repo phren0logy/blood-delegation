@@ -100,6 +100,23 @@ pub fn lookup_event(state: State, event: Event, history: [Receipt]) -> EventLook
 }
 
 @derive(Copy, Eq)
+pub enum SendEligibility { Eligible, InvalidReceipt, Obsolete, Expired, PermissionDenied }
+
+/// Check the trusted receipt linked to the caller's outstanding Send against
+/// current state, time and permission. Eligibility neither issues nor delivers a Send.
+pub fn send_eligibility(state: State, receipt: Receipt, now: u64, permitted: bool) -> SendEligibility {
+    if receipt.decision != .Dispatched || !receipt.event.authorized { return .InvalidReceipt }
+    let .Dispatch(claimant) = receipt.event.command else { return .InvalidReceipt }
+    let .Some(phase) = status(state, receipt.event.request) else { return .InvalidReceipt }
+    if phase != .Confirmed || state.superseded_by.is_some() { return .Obsolete }
+    let .Some(assignment) = state.assignment else { return .Obsolete }
+    if assignment.stage != .Dispatched || !matches(assignment, claimant) { return .Obsolete }
+    if now >= state.request.cutoff || now >= assignment.cutoff { return .Expired }
+    if !permitted { return .PermissionDenied }
+    .Eligible
+}
+
+@derive(Copy, Eq)
 pub enum Action { None, CommitPlan, Send, Stop, SaveOutcome }
 
 @derive(Copy, Eq)

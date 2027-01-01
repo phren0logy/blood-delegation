@@ -57,8 +57,9 @@ applies the rules to one job at a time, entirely in memory.
    current state and no new action. `Conflict` leaves the original intact.
 5. **Act only after the save succeeds.** Check access before sharing a
    result. Recheck permission, deadlines and the current assignment before
-   sending anything. Your app delivers offers, records claims, forwards
-   stop requests and prevents outdated messages from going out.
+   sending anything. For a pending `Send`, [check eligibility](#check-a-pending-send).
+   Your app delivers offers, records claims, forwards stop requests and
+   prevents outdated messages from going out.
 
 ### Read a past decision
 
@@ -164,17 +165,36 @@ At tick 30 the work still reads Confirmed. Each replay returns its saved
 decision without emitting another action. The pending `Send` remains on
 record, but its cutoff has passed and the caller must not send it.
 
-Link each pending `Send` to its committed `Dispatch` event. Immediately
-before sending, read the current state for the exact request. Check that
-the work is open and that the event's worker and assignment number match
-the current dispatched assignment. Require time before both cutoffs and
-current permission to send. Reassignment invalidates the old pending
-send even if the same worker and cutoffs still apply. Keep the old
-dispatch receipt for replay. Its saved `Dispatched` decision creates
-no new `Send`.
+### Check a pending send
 
-Run `blood test -k "caller sends only" --engine vm` for the in-memory
-example that checks eligibility for both pending sends after reassignment.
+Link each outstanding `Send` to its trusted, committed `Dispatch` receipt.
+Immediately before delivery, reload the current state and call
+`delegation.send_eligibility(state, receipt, now, permitted)`. Your app
+must establish that this exact action is still pending, check current
+permission and the safety of any overlap, and keep the clock continuous
+across restarts. If any of those facts are uncertain, wait.
+
+Only `Eligible` passes this check. The query changes nothing, issues no
+action and grants no authority. It cannot tell you whether delivery happened.
+Withhold the send for any other answer.
+
+- `InvalidReceipt` means the evidence fails to show a successful authorized
+  dispatch for this exact request. Reconcile the saved records.
+- `Obsolete` means the work is no longer open or the dispatched worker and
+  assignment number no longer match. Retire the old send even if the same
+  worker has a new assignment.
+- `Expired` means the work or assignment reached its cutoff. Keep the
+  receipt for replay and continue to evaluate late reports separately.
+- `PermissionDenied` means current permission is missing. The original
+  authorization cannot substitute for it.
+
+With work cutoff 20 and assignment cutoff 10, the saved dispatch passes
+at tick 9 with permission. Withdrawing permission at 9 blocks delivery.
+At tick 10 even a permitted send has expired. Replay still returns
+`Dispatched` without another `Send`.
+
+Run `blood test -k "pending send" --engine vm` for the recovery checks and
+`blood test -k "caller sends only" --engine vm` for reassignment.
 
 ### Recover a lost completion acknowledgment
 

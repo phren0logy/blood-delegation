@@ -524,25 +524,75 @@ test "caller handoff keeps one Send after a lost dispatch reply" {
     assert current.assignment == .Some(expected_dispatch())
 }
 
-// The caller has a pending Send linked to this committed dispatch event.
-priv fn can_send(state: State, dispatch: Event, now: u64, permitted: bool) -> bool {
-    if !permitted || state.superseded_by.is_some() { return false }
-    if status(state, dispatch.request) != .Some(Phase.Confirmed) { return false }
-    let .Dispatch(claimant) = dispatch.command else { return false }
-    let .Some(assignment) = state.assignment else { return false }
-    assignment.stage == .Dispatched && now < state.request.cutoff && now < assignment.cutoff
-        && matches(assignment, claimant)
+priv fn reopen_dispatch(saved: Records) -> State {
+    let .Some(current) = restore_mix(.Some(saved.clone()), true) else {
+        assert false
+        return begin(request())
+    }
+    current
+}
+
+test "pending send checks current permission and time without changing replay" {
+    let saved = lose_dispatch_reply()
+    let current = reopen_dispatch(saved)
+    let receipt = saved.history[4]
+    let before = current.clone()
+    assert send_eligibility(current, receipt, 9, true) == .Eligible
+    assert send_eligibility(current, receipt, 9, false) == .PermissionDenied
+    assert send_eligibility(current, receipt, 10, true) == .Expired
+    assert current == before
+    let replay = decide(current, receipt.event, 10, .Some(receipt.clone()))
+    assert replay.mode == .Replay && replay.decision == .Dispatched
+    assert replay.state == before && replay.action == .None
+    assert saved.pending == [Action.Send]
+}
+
+test "pending send respects the work cutoff independently of the assignment" {
+    let saved = lose_dispatch_reply()
+    let current = reopen_dispatch(saved)
+    // Offers normally cap the assignment at the work cutoff. Isolate the work check.
+    current.assignment = .Some(Assignment { cutoff: 21, ..expected_dispatch() })
+    assert send_eligibility(current, saved.history[4], 20, true) == .Expired
+}
+
+test "pending send requires successful dispatch evidence for this request" {
+    let saved = lose_dispatch_reply()
+    let current = reopen_dispatch(saved)
+    let receipt = saved.history[4]
+    let changed = receipt.clone()
+    changed.event.request.binding = "mix/2:solo"
+    assert send_eligibility(current, changed, 9, true) == .InvalidReceipt
+    changed = receipt.clone()
+    changed.event.command = .ClaimOffer(claim(1))
+    assert send_eligibility(current, changed, 9, true) == .InvalidReceipt
+    changed = receipt.clone()
+    changed.decision = .OutOfOrder
+    assert send_eligibility(current, changed, 9, true) == .InvalidReceipt
+    changed = receipt.clone()
+    changed.event.authorized = false
+    assert send_eligibility(current, changed, 9, true) == .InvalidReceipt
+}
+
+test "pending send requires open work and the current dispatched worker" {
+    let current = dispatched()
+    let receipt = Receipt { event: event("send", .Dispatch(claim(2))), decision: .Dispatched }
+    let cancelled = run(current, "cancel", .Cancel, 9, .Cancelled)
+    let revised = run(current, "revise", .Supersede { replacement_key: "mix/3" }, 9, .Superseded)
+    let finished = run(current, "result", .Finish(report()), 9, .Accepted)
+    assert send_eligibility(cancelled, receipt, 9, true) == .Obsolete
+    assert send_eligibility(revised, receipt, 9, true) == .Obsolete
+    assert send_eligibility(finished, receipt, 9, true) == .Obsolete
+    let other = receipt.clone()
+    other.event.command = .Dispatch(Claim { worker: "reed", number: 2 })
+    assert send_eligibility(current, other, 9, true) == .Obsolete
 }
 
 test "caller sends only the current assignment after replacement" {
     let saved = lose_dispatch_reply()
-    let .Some(original) = restore_mix(.Some(saved.clone()), true) else {
-        assert false
-        return
-    }
+    let original = reopen_dispatch(saved)
     let receipt = saved.history[4]
     assert saved.pending == [Action.Send] && receipt.decision == .Dispatched
-    assert can_send(original, receipt.event, 8, true)
+    assert send_eligibility(original, receipt, 8, true) == .Eligible
 
     // Overlap is explicitly safe. Both assignments have a cutoff of 10.
     let offered = run(original, "replacement-offer", offer(10), 9, .Offered)
@@ -551,9 +601,11 @@ test "caller sends only the current assignment after replacement" {
     let current = decide(claimed, dispatch, 9, .None)
     assert current.mode == .Fresh && current.decision == .Dispatched && current.action == .Send
 
-    assert !can_send(current.state, receipt.event, 9, true)
-    assert can_send(current.state, dispatch, 9, true)
-    assert !can_send(current.state, dispatch, 9, false)
+    let replacement = Receipt { event: dispatch, decision: current.decision }
+    assert send_eligibility(claimed, replacement, 9, true) == .Obsolete
+    assert send_eligibility(current.state, receipt, 9, true) == .Obsolete
+    assert send_eligibility(current.state, replacement, 9, true) == .Eligible
+    assert send_eligibility(current.state, replacement, 9, false) == .PermissionDenied
 
     let replay = decide(current.state, receipt.event, 9, .Some(receipt.clone()))
     assert replay.mode == .Replay && replay.decision == receipt.decision
