@@ -67,9 +67,19 @@ Ready event. Decline closes a pending request permanently.
 
 Offer allocates the next number. Set overlap_safe only when earlier
 execution cannot act again or overlap is safe and explicitly authorized.
-Pass declines an offer. ClaimOffer precedes Dispatch. Cutoffs are exclusive
-for new execution. Finish can arrive after either cutoff for a previously
-dispatched current claim.
+Pass declines only its own offer. ClaimOffer precedes Dispatch. Cutoffs
+are exclusive for new execution. Finish can arrive after either cutoff
+for a previously dispatched current claim.
+
+If assignment 2 passed, assignment 1 may still be running. The latest
+`State` and an `Offered` decision, even with `overlap_safe` set to false,
+cannot rule out an earlier dispatch. Before dispatching assignment 3,
+review the assignment-bound receipts and current evidence for every
+outstanding earlier execution. Require evidence that each can no longer
+act or explicit authorization for safe overlap with assignment 3.
+Authorization for assignments 1 and 2 alone does not cover assignment 3.
+Wait if the history or authority is uncertain. A `Dispatched` decision
+alone does not establish whether a send happened or remote execution stopped.
 
 Set `Report.outcome` to `Deliverable(reference)` for an immutable result
 manifest or `Failure(identity)` for a terminal failure. Set `verified` only
