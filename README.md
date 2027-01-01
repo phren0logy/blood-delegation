@@ -132,6 +132,18 @@ At tick 30 the work still reads Confirmed. Each replay returns its saved
 decision without emitting another action. The pending `Send` remains on
 record, but its cutoff has passed and the caller must not send it.
 
+Link each pending `Send` to its committed `Dispatch` event. Immediately
+before sending, read the current state for the exact request. Check that
+the work is open and that the event's worker and assignment number match
+the current dispatched assignment. Require time before both cutoffs and
+current permission to send. Reassignment invalidates the old pending
+send even if the same worker and cutoffs still apply. Keep the old
+dispatch receipt for replay. Its saved `Dispatched` decision creates
+no new `Send`.
+
+Run `blood test -k "caller sends only" --engine vm` for the in-memory
+example that checks eligibility for both pending sends after reassignment.
+
 ### Recover a lost completion acknowledgment
 
 Ask the original coordinator to look up the exact request and the

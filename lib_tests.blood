@@ -455,6 +455,43 @@ test "caller handoff keeps one Send after a lost dispatch reply" {
     assert current.assignment == .Some(expected_dispatch())
 }
 
+// The caller has a pending Send linked to this committed dispatch event.
+priv fn can_send(state: State, dispatch: Event, now: u64, permitted: bool) -> bool {
+    if !permitted || state.superseded_by.is_some() { return false }
+    if status(state, dispatch.request) != .Some(Phase.Confirmed) { return false }
+    let .Dispatch(claimant) = dispatch.command else { return false }
+    let .Some(assignment) = state.assignment else { return false }
+    assignment.stage == .Dispatched && now < state.request.cutoff && now < assignment.cutoff
+        && matches(assignment, claimant)
+}
+
+test "caller sends only the current assignment after replacement" {
+    let saved = lose_dispatch_reply()
+    let .Some(original) = restore_mix(.Some(saved.clone()), true) else {
+        assert false
+        return
+    }
+    let receipt = saved.history[4]
+    assert saved.pending == [Action.Send] && receipt.decision == .Dispatched
+    assert can_send(original, receipt.event, 8, true)
+
+    // Overlap is explicitly safe. Both assignments have a cutoff of 10.
+    let offered = run(original, "replacement-offer", offer(10), 9, .Offered)
+    let claimed = run(offered, "replacement-claim", .ClaimOffer(claim(2)), 9, .Claimed)
+    let dispatch = event("replacement-send", .Dispatch(claim(2)))
+    let current = decide(claimed, dispatch, 9, .None)
+    assert current.mode == .Fresh && current.decision == .Dispatched && current.action == .Send
+
+    assert !can_send(current.state, receipt.event, 9, true)
+    assert can_send(current.state, dispatch, 9, true)
+    assert !can_send(current.state, dispatch, 9, false)
+
+    let replay = decide(current.state, receipt.event, 9, .Some(receipt.clone()))
+    assert replay.mode == .Replay && replay.decision == receipt.decision
+    assert replay.state == current.state && replay.action == .None
+    assert saved.history[4] == Receipt { event: event("send", .Dispatch(claim(1))), decision: .Dispatched }
+}
+
 test "caller handoff rejects incomplete dispatch records" {
     assert restore_mix(.Some(lose_reply()), true).is_none()
     let saved = lose_dispatch_reply()
