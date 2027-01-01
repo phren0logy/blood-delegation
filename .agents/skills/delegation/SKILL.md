@@ -22,3 +22,10 @@ Follow startup, toolchain, and privacy rules in [AGENTS.md](../../../AGENTS.md).
 Follow the pinned `blood guide naming` and `blood guide style`. Use meaningful
 names and types that exclude invalid states where practical, and document
 nonobvious caller preconditions, invariants, and replay or evidence obligations.
+
+## Choose a useful example
+
+Show the caller what to do when the same event returns. Reuse a
+decision example before building another harness. A stable decision
+and a single durable effect are separate obligations. Leave the latter
+with the caller and identify it as unverified here.
