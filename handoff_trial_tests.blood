@@ -56,6 +56,7 @@ priv fn step_tag(step: Step) -> str {
     let decision = match step.decision {
         .Pending => "Pending",
         .Confirmed => "Confirmed",
+        .Dispatched => "Dispatched",
         _ => "Other",
     }
     let action = match step.action {
@@ -106,10 +107,12 @@ priv fn assert_recovered_decisions(rows: Reopened, work: Request, start: Event, 
     "${rows.current.request.key}:${phase_tag(current_phase)}:${step_tag(replay)}:${step_tag(again)}:${pending_tag(rows.pending)}"
 }
 
-priv fn handoff_child_env(export_path: str, proof_path: str) -> Vec<str> needs { std.sys.Env } {
+priv fn handoff_child_env(export_path: str, dispatch_path: str, proof_path: str) -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = [
         "BLOOD_NO_VERDICT_CACHE=1",
+        "BLOOD_JOBS=1",
         "DELEGATION_SAVED_EXPORT=$export_path",
+        "DELEGATION_DISPATCH_EXPORT=$dispatch_path",
         "DELEGATION_INVENTORY=complete",
         "DELEGATION_RECOVERY_PROOF=$proof_path",
     ]
@@ -200,8 +203,17 @@ test "fresh process opens saved export and recovers decisions" {
                 assert false
                 return
             }
+            let .Some(dispatch_path) = std.sys.Env.var("DELEGATION_DISPATCH_EXPORT") else {
+                assert false
+                return
+            }
             let summary = assert_recovered_decisions(rows, work, start, ready)
-            std.sys.write_text(proof_path, summary)?
+            let recovered = assert_pending_dispatch(std.sys.Fs.read_text(dispatch_path)?, inventory_complete)
+            for i in 0..7 {
+                let input = std.sys.Fs.read_text("$dispatch_path.$i")?
+                assert reopen_pending_dispatch(sample_dispatch(), inventory_complete, input).is_none()
+            }
+            std.sys.write_text(proof_path, "$summary:$recovered")?
             return
         }
 
@@ -213,11 +225,20 @@ test "fresh process opens saved export and recovers decisions" {
         let dir = std.r#test.TempDir.with_prefix("handoff")?
         defer { let _ = try std.r#test.TempDir.close(move dir) }
         let export_path = dir.join("confirmation.json")?
+        let dispatch_path = dir.join("dispatch.json")?
         let proof_path = dir.join("recovered.txt")?
         let child_db = dir.join("db")?
 
         let exported = saved_confirmation_json(work, start, ready)
         std.sys.write_text(export_path, exported)?
+        let saved = saved_dispatch()
+        let dispatch_text = std.json.encode(saved)
+        std.sys.write_text(dispatch_path, dispatch_text)?
+        let rejected = rejected_exports(saved)?
+        assert rejected.len() == 7
+        for i in 0..rejected.len() {
+            std.sys.write_text("$dispatch_path.$i", rejected[i])?
+        }
         assert !std.sys.Fs.exists(proof_path)?
 
         let cmd = std.sys.command("blood")
@@ -231,9 +252,110 @@ test "fresh process opens saved export and recovers decisions" {
             "-k",
             "fresh process opens saved export and recovers decisions",
         ]
-        cmd.env = .Some(handoff_child_env(export_path, proof_path))
+        cmd.env = .Some(handoff_child_env(export_path, dispatch_path, proof_path))
         let _ = std.sys.Process.run(cmd)?
-        assert std.sys.Fs.read_text(proof_path)? == "kite:Confirmed:Replay/Pending/None:Replay/Confirmed/None:CommitPlan"
+        assert std.sys.Fs.read_text(proof_path)? == "kite:Confirmed:Replay/Pending/None:Replay/Confirmed/None:CommitPlan:Replay/Dispatched/None"
         assert std.sys.Fs.read_text(export_path)? == exported
+        assert std.sys.Fs.read_text(dispatch_path)? == dispatch_text
+        for i in 0..rejected.len() {
+            assert std.sys.Fs.read_text("$dispatch_path.$i")? == rejected[i]
+        }
     }
+}
+
+priv fn sample_dispatch() -> Event {
+    Event {
+        id: "launch", request: sample_work(), authorized: true,
+        command: .Dispatch(Claim { number: 1, worker: "glider" }),
+    }
+}
+
+priv fn saved_dispatch() -> DispatchExport {
+    let work = sample_work()
+    let saved = DispatchExport {
+        key: work.key.clone(), binding: work.binding.clone(), cutoff: work.cutoff,
+        phase: "Confirmed", worker: "glider", number: 1, assignment_cutoff: 10, stage: "Dispatched",
+        history: [
+            DispatchRow { id: "fold", tick: 1, command: "Create", decision: "Confirmed" },
+            DispatchRow { id: "invite", tick: 2, command: "Offer", decision: "Offered" },
+            DispatchRow { id: "take", tick: 6, command: "ClaimOffer", decision: "Claimed" },
+            DispatchRow { id: "launch", tick: 8, command: "Dispatch", decision: "Dispatched" },
+        ],
+        pending_send_ids: [],
+    }
+    let .Some(history) = dispatch_history(work, saved.history) else {
+        assert false
+        return saved
+    }
+    let current = begin(work)
+    for row in history {
+        let step = decide(current, row.receipt.event, row.tick, .None)
+        assert step.mode == .Fresh && step.decision == row.receipt.decision
+        if step.action == .CommitPlan {
+            // This caller completes the plan before offering the work.
+            assert step.decision == .Confirmed
+        } else if step.action == .Send {
+            assert row.receipt.event == sample_dispatch()
+            saved.pending_send_ids.push(row.receipt.event.id.clone())
+        } else {
+            assert step.action == .None
+        }
+        current = step.state.clone()
+    }
+    assert current.phase == .Confirmed && saved.pending_send_ids == ["launch"]
+    assert current.assignment == .Some(Assignment {
+        worker: saved.worker.clone(), number: saved.number, cutoff: saved.assignment_cutoff, stage: .Dispatched,
+    })
+    saved
+}
+
+priv fn assert_pending_dispatch(text: str, complete: bool) -> str {
+    let dispatch = sample_dispatch()
+    let .Some(rows) = reopen_pending_dispatch(dispatch, complete, text) else {
+        assert false
+        return ""
+    }
+    assert send_eligibility(rows.current, rows.receipt, 9, true) == .Eligible
+    assert send_eligibility(rows.current, rows.receipt, 9, false) == .PermissionDenied
+    assert send_eligibility(rows.current, rows.receipt, 10, true) == .Expired
+    let replay = decide(rows.current, dispatch, 10, .Some(rows.receipt.clone()))
+    assert replay.mode == .Replay && replay.decision == .Dispatched
+    assert replay.state == rows.current && replay.action == .None
+    step_tag(replay)
+}
+
+test "history agreement cannot replace independent evidence for a pending dispatch" {
+    let saved = saved_dispatch()
+    let exported = std.json.encode(saved)
+    let dispatch = sample_dispatch()
+    assert assert_pending_dispatch(exported, true) == "Replay/Dispatched/None"
+    assert reopen_pending_dispatch(dispatch, false, exported).is_none()
+    let changed = dispatch.clone()
+    changed.request.binding = "fold/2:azure"
+    assert reopen_pending_dispatch(changed, true, exported).is_none()
+    let rejected = rejected_exports(saved)?
+    for input in rejected {
+        assert reopen_pending_dispatch(dispatch, true, input).is_none()
+    }
+    assert std.json.encode(saved) == exported
+}
+
+priv fn rejected_exports(saved: DispatchExport) -> Vec<str> fails { std.NotFound } {
+    let missing = saved.clone()
+    let _ = missing.history.remove(2)?
+    let late = saved.clone()
+    late.history[2].tick = 10
+    let duplicate = saved.clone()
+    duplicate.history[2].id = "fold"
+    let different = saved.clone()
+    different.assignment_cutoff = 11
+    let absent = saved.clone()
+    absent.pending_send_ids.clear()
+    let unrelated = saved.clone()
+    unrelated.pending_send_ids = ["take"]
+    let repeated = saved.clone()
+    repeated.pending_send_ids.push("launch")
+
+    let invalid = [missing, late, duplicate, different, absent, unrelated, repeated]
+    [std.json.encode(row) for row in invalid]
 }

@@ -82,6 +82,10 @@ pub enum Decision {
 @derive(Eq)
 pub struct Receipt { event: Event, decision: Decision }
 
+/// One committed decision with the original tick supplied to decide.
+@derive(Eq)
+pub struct TimedReceipt { tick: u64, receipt: Receipt }
+
 @derive(Copy, Eq)
 pub enum EventLookup { Unknown, Refused, Recorded(Decision) }
 
@@ -248,4 +252,22 @@ priv fn finish(mut state: State, r: Report) -> Decision {
     state.phase = .Finished
     state.outcome = .Some(r.outcome.clone())
     .Accepted
+}
+
+/// Compare a nonempty history in commit order with the saved state, without actions.
+/// The caller establishes completeness, generation and clock continuity independently.
+/// Agreement cannot establish absence, current permission or pending action identity.
+pub fn history_agrees(request: Request, saved: State, history: [TimedReceipt]) -> bool {
+    if history.is_empty() || saved.request != request { return false }
+    let seen = std.Set.new<str>()
+    let current = begin(request)
+    for row in history {
+        if row.receipt.event.request != request || !seen.insert_str_view(row.receipt.event.id) {
+            return false
+        }
+        if advance(mut current, row.receipt.event, row.tick) != row.receipt.decision {
+            return false
+        }
+    }
+    current == saved
 }

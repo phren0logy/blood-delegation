@@ -708,3 +708,46 @@ test "caller completion recovery waits for a receipt and refuses inconsistent re
     let inconsistent = State { outcome: .Some(Outcome.Failure("mix-a")), ..completion.state }
     assert recover_completion(inconsistent, delivery, .Some(saved)) == .Review
 }
+
+test "history agreement checks decisions even when refusals leave no trace in state" {
+    let work = request()
+    let state = begin(work)
+    let denied = event("denied", .Create(facts(true)))
+    denied.authorized = false
+    let refusal = TimedReceipt { tick: 1, receipt: Receipt { event: denied, decision: .Unauthorized } }
+    let late = TimedReceipt {
+        tick: work.cutoff,
+        receipt: Receipt { event: event("late", .Create(facts(true))), decision: .Expired },
+    }
+    let history = [refusal.clone(), late.clone()]
+    assert history_agrees(work, state, history)
+    assert history_agrees(work, state, [refusal.clone()])
+    let changed = refusal.clone()
+    changed.receipt.decision = .OutOfOrder
+    assert !history_agrees(work, state, [changed, late.clone()])
+    assert !history_agrees(work, state, [refusal.clone(), late.clone(), refusal.clone()])
+    assert !history_agrees(work, state, [])
+    let other = Request { binding: "loop/other", ..work.clone() }
+    assert !history_agrees(other, state, history)
+    let foreign = refusal.clone()
+    foreign.receipt.event.request = other
+    assert !history_agrees(work, state, [foreign, late.clone()])
+    assert state == begin(work) && history == [refusal, late]
+}
+
+test "history agreement follows commit order and compares the whole saved state" {
+    let rows = lose_dispatch_reply()
+    let current = reopen_dispatch(rows)
+    let history = [TimedReceipt { tick: 8, receipt: r.clone() } for r in rows.history]
+    history[0].tick = 0
+    history[1].tick = 1
+    assert history_agrees(rows.request, current, history)
+    let changed = current.clone()
+    changed.superseded_by = .Some("another-loop")
+    assert !history_agrees(rows.request, changed, history)
+    let before = history.clone()
+    history[3] = before[4].clone()
+    history[4] = before[3].clone()
+    assert !history_agrees(rows.request, current, history)
+    assert current == reopen_dispatch(rows)
+}

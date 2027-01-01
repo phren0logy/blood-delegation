@@ -51,10 +51,11 @@ applies the rules to one job at a time, entirely in memory.
    Use a monotonic clock for `now`. It can advance between retries.
 4. **Save the decision.** For a `Fresh` step, check the version and owner
    and save everything in one transaction. Include `step.state`, a
-   `Receipt` containing the original event and `step.decision`, the evidence
-   and the proposed action. Save refusals too. If another writer got there
-   first, reload and retry. `Replay` gives you the old decision with the
-   current state and no new action. `Conflict` leaves the original intact.
+   `Receipt` containing the original event and `step.decision`, the original
+   decision tick, the evidence and the proposed action. Save refusals too.
+   If another writer got there first, reload and retry. `Replay` gives you
+   the old decision with the current state and no new action. `Conflict`
+   leaves the original intact.
 5. **Act only after the save succeeds.** Check access before sharing a
    result. Recheck permission, deadlines and the current assignment before
    sending anything. For a pending `Send`, [check eligibility](#check-a-pending-send).
@@ -165,6 +166,26 @@ At tick 30 the work still reads Confirmed. Each replay returns its saved
 decision without emitting another action. The pending `Send` remains on
 record, but its cutoff has passed and the caller must not send it.
 
+### Check the saved history
+
+Before relying on a reopened job, check read access and obtain the saved
+state and complete receipts from the same current generation. Call
+`delegation.history_agrees(request, saved, history)` with the original
+request and one `TimedReceipt` per commit in commit order. Each pairs a
+`receipt` with the `tick` used for its fresh decision. Keep refusals and
+exclude retries. Two commits can share a tick.
+
+The check starts from the original request, applies the rules at each
+recorded tick and compares every decision and the entire final state.
+It returns only a boolean. A different request, repeated event ID,
+empty history or mismatch returns false. Wait for evidence in that case.
+Never use this check to establish absence or rebuild a queue.
+
+A consistent old prefix can pass. So can a history missing a refusal
+that left the state unchanged. Verify completeness, generation and clock
+continuity independently. For a [pending dispatch](docs/handoff.md#reopening-a-pending-dispatch),
+also verify the outstanding action and current permission before delivery.
+
 ### Check a pending send
 
 Link each outstanding `Send` to its trusted, committed `Dispatch` receipt.
@@ -221,6 +242,6 @@ in-memory example. It recovers both outcome variants after the reply is
 lost, including when a revision arrives before recovery. It also checks
 that missing or inconsistent evidence cannot release a result.
 
-The [fresh-process example](docs/handoff.md) reopens only a confirmation
-before assignment. The app must test durable storage, atomic commits and
-delivery of the original actions.
+The [fresh-process examples](docs/handoff.md) reopen a confirmation and
+a pending dispatch. The app must test durable storage, atomic commits
+and delivery of the original actions.

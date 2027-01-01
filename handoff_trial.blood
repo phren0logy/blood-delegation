@@ -71,3 +71,74 @@ priv fn retry_saved(rows: Reopened, event: Event, now: u64) -> Option<Step> {
     }
     .None
 }
+
+// This example has a fixed command vocabulary. All four commands are
+// authorized and share one request. The saved assignment is independent.
+@derive(std.Json)
+priv struct DispatchRow { id: str, tick: u64, command: str, decision: str }
+
+@derive(std.Json)
+priv struct DispatchExport {
+    key: str
+    binding: str
+    cutoff: u64
+    phase: str
+    worker: str
+    number: u64
+    assignment_cutoff: u64
+    stage: str
+    history: Vec<DispatchRow>
+    pending_send_ids: Vec<str>
+}
+
+priv fn dispatch_history(work: Request, rows: [DispatchRow]) -> Option<Vec<TimedReceipt>> {
+    let history: Vec<TimedReceipt> = []
+    let claimant = Claim { number: 1, worker: "glider" }
+    for row in rows {
+        if row.id.is_empty() { return .None }
+        let command: Command = match row.command {
+            "Create" => .Create(Inputs { verified: true, held: true, plan_ready: true }),
+            "Offer" => .Offer { worker: claimant.worker.clone(), cutoff: 10, overlap_safe: false },
+            "ClaimOffer" => .ClaimOffer(claimant.clone()),
+            "Dispatch" => .Dispatch(claimant.clone()),
+            _ => return .None,
+        }
+        let decision: Decision = match row.decision {
+            "Confirmed" => .Confirmed,
+            "Offered" => .Offered,
+            "Claimed" => .Claimed,
+            "Dispatched" => .Dispatched,
+            _ => return .None,
+        }
+        let event = Event { id: row.id.clone(), request: work.clone(), authorized: true, command }
+        history.push(TimedReceipt { tick: row.tick, receipt: Receipt { event, decision } })
+    }
+    .Some(history)
+}
+
+priv struct PendingDispatch { current: State, receipt: Receipt }
+
+// This checkpoint requires independent evidence of one outstanding Send.
+// A successful history check alone cannot supply it.
+priv fn reopen_pending_dispatch(dispatch: Event, inventory_complete: bool, text: str) -> Option<PendingDispatch> {
+    if !inventory_complete { return .None }
+    let .Some(saved) = (try std.json.decode<DispatchExport>(text)).ok() else { return .None }
+    if saved.phase != "Confirmed" || saved.stage != "Dispatched" { return .None }
+    let work = Request { key: saved.key.clone(), binding: saved.binding.clone(), cutoff: saved.cutoff }
+    let assignment = Assignment {
+        worker: saved.worker.clone(), number: saved.number, cutoff: saved.assignment_cutoff, stage: .Dispatched,
+    }
+    let current = State {
+        request: work.clone(), phase: .Confirmed, assignment: .Some(assignment),
+        outcome: .None, superseded_by: .None,
+    }
+    let .Some(history) = dispatch_history(work, saved.history) else { return .None }
+    if !history_agrees(dispatch.request, current, history) { return .None }
+    if saved.pending_send_ids != [dispatch.id.clone()] { return .None }
+    for row in history {
+        if row.receipt.event == dispatch && row.receipt.decision == .Dispatched {
+            return .Some(PendingDispatch { current, receipt: row.receipt.clone() })
+        }
+    }
+    .None
+}
