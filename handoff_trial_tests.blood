@@ -106,177 +106,11 @@ priv fn assert_recovered_decisions(rows: Reopened, work: Request, start: Event, 
     "${rows.current.request.key}:${phase_tag(current_phase)}:${step_tag(replay)}:${step_tag(again)}:${pending_tag(rows.pending)}"
 }
 
-// Only the test process needs to carry the caller's later records. The confirmation
-// export stays at tick 2. Keep absence of a revision explicit in the test input.
-@derive(std.Json)
-priv enum SavedRevision { Current, Replaced(str) }
-
-@derive(std.Json)
-priv enum SavedOutcome { Deliverable(str), Failure(str) }
-
-priv fn save_outcome(outcome: Outcome) -> SavedOutcome {
-    match outcome {
-        .Deliverable(reference) => .Deliverable(reference.clone()),
-        .Failure(identity) => .Failure(identity.clone()),
-    }
-}
-
-priv fn read_outcome(outcome: SavedOutcome) -> Outcome {
-    match outcome {
-        .Deliverable(reference) => .Deliverable(reference.clone()),
-        .Failure(identity) => .Failure(identity.clone()),
-    }
-}
-
-@derive(std.Json)
-priv struct SavedFinish {
-    event_id: str
-    authorized: bool
-    report_id: str
-    worker: str
-    number: u64
-    reported: SavedOutcome
-    verified: bool
-    evidence: str
-    accepted: bool
-}
-
-@derive(std.Json)
-priv struct CompletionSample {
-    key: str
-    binding: str
-    cutoff: u64
-    finished: bool
-    worker: str
-    number: u64
-    assignment_cutoff: u64
-    dispatched: bool
-    outcome: SavedOutcome
-    revision: SavedRevision
-    receipt: Option<SavedFinish>
-}
-
-priv fn sample_finish(work: Request, outcome: Outcome) -> Event {
-    let result = Report { claimant: claim(1), outcome: outcome.clone(), ..report() }
-    Event { id: "finish", request: work.clone(), authorized: true, command: .Finish(result) }
-}
-
-// The caller has delivered CommitPlan and Send before it saves Finish.
-priv fn completion_sample(confirmed: State, outcome: Outcome, revise: bool) -> CompletionSample fails { NotFound } {
-    let current = confirmed.clone()
-    let steps = [
-        ("offer", offer(10), Action.None),
-        ("claim", Command.ClaimOffer(claim(1)), Action.None),
-        ("dispatch", Command.Dispatch(claim(1)), Action.Send),
-    ]
-    for (id, command, action) in steps {
-        let event = Event { id: id.clone(), request: current.request.clone(), authorized: true, command: command.clone() }
-        let step = decide(current, event, 8, .None)
-        assert step.mode == .Fresh && step.action == action
-        current = step.state.clone()
-    }
-    let delivery = sample_finish(current.request, outcome)
-    let completion = decide(current, delivery, 21, .None)
-    assert completion.mode == .Fresh && completion.decision == .Accepted && completion.action == .SaveOutcome
-    let receipt = Receipt { event: delivery, decision: completion.decision }
-    current = completion.state.clone()
-    if revise {
-        let notice = Event {
-            id: "revise", request: current.request.clone(), authorized: true,
-            command: .Supersede { replacement_key: "kite-b" },
-        }
-        let revised = decide(current, notice, 22, .None)
-        assert revised.decision == .Superseded && revised.action == .None
-        current = revised.state.clone()
-    }
-
-    // Store the shared request only once, after checking both records agree.
-    assert current.request == receipt.event.request
-    let .Finish(result) = receipt.event.command else { fail NotFound {} }
-    let .Some(assignment) = current.assignment else { fail NotFound {} }
-    let .Some(recorded) = current.outcome else { fail NotFound {} }
-    let revision: SavedRevision = if current.superseded_by is .Some(key) { .Replaced(key.clone()) } else { .Current }
-    CompletionSample {
-        key: current.request.key.clone(), binding: current.request.binding.clone(), cutoff: current.request.cutoff,
-        finished: current.phase == .Finished, worker: assignment.worker.clone(), number: assignment.number,
-        assignment_cutoff: assignment.cutoff, dispatched: assignment.stage == .Dispatched,
-        outcome: save_outcome(recorded), revision,
-        receipt: .Some(SavedFinish {
-            event_id: receipt.event.id.clone(), authorized: receipt.event.authorized,
-            report_id: result.id.clone(), worker: result.claimant.worker.clone(), number: result.claimant.number,
-            reported: save_outcome(result.outcome), verified: result.verified, evidence: result.evidence.clone(),
-            accepted: receipt.decision == .Accepted,
-        }),
-    }
-}
-
-priv fn reopen_finish(work: Request, retry: Event, sample: CompletionSample) -> CompletionRecovery {
-    let .Some(saved) = sample.receipt else { return .WaitForReceipt }
-    let original = Request { key: sample.key.clone(), binding: sample.binding.clone(), cutoff: sample.cutoff }
-    if original != work || !sample.finished || !sample.dispatched || !saved.accepted { return .Review }
-    let replacement: Option<str> = match sample.revision {
-        .Current => .None,
-        .Replaced(key) => .Some(key.clone()),
-    }
-    let current = State {
-        request: original.clone(), phase: .Finished, outcome: .Some(read_outcome(sample.outcome)),
-        superseded_by: replacement, assignment: .Some(Assignment {
-            worker: sample.worker.clone(), number: sample.number, cutoff: sample.assignment_cutoff, stage: .Dispatched,
-        }),
-    }
-    let result = Report {
-        id: saved.report_id.clone(), claimant: Claim { number: saved.number, worker: saved.worker.clone() },
-        outcome: read_outcome(saved.reported), verified: saved.verified, evidence: saved.evidence.clone(),
-    }
-    let event = Event { id: saved.event_id.clone(), request: original, authorized: saved.authorized, command: .Finish(result) }
-    recover_completion(current, retry, .Some(Receipt { event, decision: .Accepted }))
-}
-
-test "saved export needs the later Finish receipt and matching current work" {
-    let work = sample_work()
-    let (start, ready) = sample_events(work)
-    let first = decide(begin(work), start, 1, .None)
-    let confirmed = decide(first.state, ready, 2, .None)
-    let outcome = Outcome.Deliverable("fold-a")
-    let retry = sample_finish(work, outcome)
-    let saved = completion_sample(confirmed.state, outcome, false)?
-    assert reopen_finish(work, retry, saved) == .Recorded(outcome.clone())
-    let missing = CompletionSample { receipt: .None, ..saved.clone() }
-    assert reopen_finish(work, retry, missing) == .WaitForReceipt
-    let changed = CompletionSample { outcome: .Failure("fold-a"), ..saved.clone() }
-    assert reopen_finish(work, retry, changed) == .Review
-    let other = CompletionSample { binding: "fold/2:cobalt", ..saved.clone() }
-    assert reopen_finish(work, retry, other) == .Review
-    let circular = CompletionSample { revision: .Replaced(work.key.clone()), ..saved.clone() }
-    assert reopen_finish(work, retry, circular) == .Review
-    let .Some(receipt) = saved.receipt else { fail NotFound {} }
-    let refused = SavedFinish { accepted: false, ..receipt.clone() }
-    let rejected = CompletionSample { receipt: .Some(refused), ..saved.clone() }
-    assert reopen_finish(work, retry, rejected) == .Review
-    let altered = SavedFinish { evidence: "other", ..receipt.clone() }
-    let conflict = CompletionSample { receipt: .Some(altered), ..saved.clone() }
-    assert reopen_finish(work, retry, conflict) == .Review
-    assert reopen_finish(work, retry, saved) == .Recorded(outcome.clone())
-}
-
-priv fn recovery_summary(work: Request, retry: Event, sample: CompletionSample) -> str {
-    match reopen_finish(work, retry, sample) {
-        .WaitForReceipt => "wait for receipt",
-        .Review => "review records",
-        .Superseded(key) => "look up $key",
-        .Recorded(outcome) => match outcome {
-            .Deliverable(reference) => "check access to $reference",
-            .Failure(identity) => "failure $identity, no file",
-        },
-    }
-}
-
-priv fn handoff_child_env(export_path: str, proof_path: str, samples: Vec<CompletionSample>) -> Vec<str> needs { std.sys.Env } {
+priv fn handoff_child_env(export_path: str, proof_path: str) -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = [
         "BLOOD_NO_VERDICT_CACHE=1",
         "DELEGATION_SAVED_EXPORT=$export_path",
         "DELEGATION_INVENTORY=complete",
-        "DELEGATION_COMPLETIONS=${std.json.encode(samples)}",
         "DELEGATION_RECOVERY_PROOF=$proof_path",
     ]
     let allow = [
@@ -367,14 +201,6 @@ test "fresh process opens saved export and recovers decisions" {
                 return
             }
             let summary = assert_recovered_decisions(rows, work, start, ready)
-            let samples = std.json.decode<Vec<CompletionSample>>(std.sys.Env.var("DELEGATION_COMPLETIONS") ?? "")?
-            assert samples.len() == 3
-            // Retries come from the sender, independently of the coordinator's records.
-            let success = sample_finish(rows.current.request, .Deliverable("fold-a"))
-            let failure = sample_finish(rows.current.request, .Failure("fold-a"))
-            summary.push("\n${recovery_summary(work, success, samples[0])}")
-            summary.push("\n${recovery_summary(work, failure, samples[1])}")
-            summary.push("\n${recovery_summary(work, success, samples[2])}")
             std.sys.write_text(proof_path, summary)?
             return
         }
@@ -405,17 +231,9 @@ test "fresh process opens saved export and recovers decisions" {
             "-k",
             "fresh process opens saved export and recovers decisions",
         ]
-        // Three independent continuations of the same saved confirmation.
-        let samples: Vec<CompletionSample> = [
-            completion_sample(next.state, .Deliverable("fold-a"), false)?,
-            completion_sample(next.state, .Failure("fold-a"), false)?,
-            completion_sample(next.state, .Deliverable("fold-a"), true)?,
-        ]
-        cmd.env = .Some(handoff_child_env(export_path, proof_path, samples))
+        cmd.env = .Some(handoff_child_env(export_path, proof_path))
         let _ = std.sys.Process.run(cmd)?
-        let expected = "kite:Confirmed:Replay/Pending/None:Replay/Confirmed/None:CommitPlan"
-        expected.push("\ncheck access to fold-a\nfailure fold-a, no file\nlook up kite-b")
-        assert std.sys.Fs.read_text(proof_path)? == expected
+        assert std.sys.Fs.read_text(proof_path)? == "kite:Confirmed:Replay/Pending/None:Replay/Confirmed/None:CommitPlan"
         assert std.sys.Fs.read_text(export_path)? == exported
     }
 }

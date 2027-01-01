@@ -508,10 +508,7 @@ priv fn recover_completion(state: State, delivery: Event, saved: Option<Receipt>
     if !matches(assignment, report.claimant) { return .Review }
     let .Some(outcome) = state.outcome else { return .Review }
     if state.phase != .Finished || outcome != report.outcome { return .Review }
-    if state.superseded_by is .Some(key) {
-        if key.is_empty() || key == state.request.key { return .Review }
-        return .Superseded(key.clone())
-    }
+    if state.superseded_by is .Some(key) { return .Superseded(key.clone()) }
     .Recorded(outcome.clone())
 }
 

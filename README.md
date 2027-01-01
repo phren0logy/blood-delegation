@@ -134,17 +134,18 @@ record, but its cutoff has passed and the caller must not send it.
 
 ### Recover a lost completion acknowledgment
 
-Retry the exact `Finish` event under its original ID with the same
-coordinator. A replay of `Accepted` confirms that the coordinator already
-accepted that report. Its action is `None`. Use the original transaction
-and its recorded actions to reconcile delivery. If the receipt inventory
-is incomplete, wait for the coordinator to recover it. Once the
-coordinator establishes that the event ID is absent, it can process the
-same event through the normal decision path.
+Ask the original coordinator to look up the exact request and the
+original `Finish` event ID. Read the current state and receipt together
+from the same snapshot. If the receipt inventory is incomplete, wait.
+The coordinator can process the event as new only after confirming
+that the ID is absent.
 
-Read the current state for the exact request before offering a result
-for collection. An accepted report should agree with the outcome on the
-finished work. Send conflicting records for review. Check `superseded_by`
+Pass the current state, original event, current tick and saved receipt
+to `decide`. A replay of `Accepted` must leave the state unchanged and
+return no action.
+Reconcile delivery against the original transaction. Check that the
+verified report matches the dispatched worker, assignment number and
+recorded outcome. Send discrepancies for review. Check `superseded_by`
 even if the phase still reads `Finished`. A replacement key means the
 outcome belongs to the previous work. Keep its acceptance as history and
 look up the replacement under its own request. A current `Deliverable`
@@ -156,8 +157,6 @@ in-memory example. It recovers both outcome variants after the reply is
 lost, including when a revision arrives before recovery. It also checks
 that missing or inconsistent evidence cannot release a result.
 
-To try the same decision in a fresh process, run
-`blood test --offline --engine native -k "saved export"`.
-The [handoff example](docs/handoff.md#after-a-lost-finish-reply) shows
-which later records the caller must supply alongside the confirmation.
-The examples leave durable storage, atomic commits and delivery to the app.
+The [fresh-process example](docs/handoff.md) reopens only a confirmation
+before assignment. The app must test durable storage, atomic commits and
+delivery of the original actions.
