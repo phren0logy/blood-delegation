@@ -15,6 +15,13 @@ tests, and independently invented examples only.
    use `blood guide` and `blood guide std`.
 3. Read the [local skill](.agents/skills/delegation/SKILL.md).
 
+## Keep callers independent of storage
+
+Expose decisions in Delegation types. Keep database handles, clocks and
+delivery code with the caller. When replacing storage, replay a confirmed
+request after a lost reply. The same job must survive without a second
+commitment. Reject incomplete recovery evidence before acting.
+
 ## Choose the task
 
 - **Before writing Blood code:** follow the
