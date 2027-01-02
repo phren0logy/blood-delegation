@@ -190,43 +190,54 @@ pub fn decide(state: State, event: Event, now: u64, saved: Option<Receipt>) -> S
     step
 }
 
+priv fn is_closed(phase: Phase) -> bool {
+    phase == .Finished || phase == .Cancelled || phase == .Declined
+}
+
+priv fn check_live(state: State, now: u64) -> Option<Decision> {
+    if is_closed(state.phase) { return .Some(.Closed) }
+    if now >= state.request.cutoff { return .Some(.Expired) }
+    .None
+}
+
 priv fn advance(mut state: State, event: Event, now: u64) -> Decision {
     if !event.authorized { return .Unauthorized }
     if state.superseded_by.is_some() { return .Closed }
-    // A notice can precede Create or arrive after expiry. Keep any prior terminal decision.
-    if event.command is .Supersede { replacement_key } {
-        if replacement_key.is_empty() || replacement_key == state.request.key { return .Conflict }
-        state.superseded_by = .Some(replacement_key.clone())
-        if state.phase == .New || state.phase == .Pending || state.phase == .Confirmed {
-            state.phase = .Superseded
-        }
-        return .Superseded
-    }
-    if event.command is .Finish(r) { return finish(mut state, r) }
-    if state.phase == .Finished || state.phase == .Cancelled || state.phase == .Declined {
-        return .Closed
-    }
-    if event.command is .Cancel {
-        if state.phase == .New { return .OutOfOrder }
-        state.phase = .Cancelled
-        return .Cancelled
-    }
-    if now >= state.request.cutoff { return .Expired }
     match event.command {
+        // A notice can precede Create or arrive after expiry. Keep any prior terminal decision.
+        .Supersede { replacement_key } => {
+            if replacement_key.is_empty() || replacement_key == state.request.key { return .Conflict }
+            state.superseded_by = .Some(replacement_key.clone())
+            if state.phase == .New || state.phase == .Pending || state.phase == .Confirmed {
+                state.phase = .Superseded
+            }
+            .Superseded
+        },
+        .Finish(r) => finish(mut state, r),
+        .Cancel => {
+            if is_closed(state.phase) { return .Closed }
+            if state.phase == .New { return .OutOfOrder }
+            state.phase = .Cancelled
+            .Cancelled
+        },
         .Create(facts) => {
+            if check_live(state, now) is .Some(stop) { return stop }
             if state.phase != .New { return .OutOfOrder }
             readiness(mut state, facts)
         },
         .Ready(facts) => {
+            if check_live(state, now) is .Some(stop) { return stop }
             if state.phase != .Pending { return .OutOfOrder }
             readiness(mut state, facts)
         },
         .Decline => {
+            if check_live(state, now) is .Some(stop) { return stop }
             if state.phase != .Pending { return .OutOfOrder }
             state.phase = .Declined
             .Declined
         },
         .Offer { worker, cutoff, overlap_safe } => {
+            if check_live(state, now) is .Some(stop) { return stop }
             if state.phase != .Confirmed { return .OutOfOrder }
             if cutoff <= now || cutoff > state.request.cutoff { return .Expired }
             let number: u64 = 1
@@ -241,7 +252,6 @@ priv fn advance(mut state: State, event: Event, now: u64) -> Decision {
         .Pass(c) => change(mut state, c, now, .Offered, .Declined, .Passed),
         .ClaimOffer(c) => change(mut state, c, now, .Offered, .Claimed, .Claimed),
         .Dispatch(c) => change(mut state, c, now, .Claimed, .Dispatched, .Dispatched),
-        _ => .OutOfOrder,
     }
 }
 
@@ -259,6 +269,7 @@ priv fn matches(a: Assignment, c: Claim) -> bool {
 }
 
 priv fn change(mut state: State, c: Claim, now: u64, from_stage: Stage, next: Stage, reply: Decision) -> Decision {
+    if check_live(state, now) is .Some(stop) { return stop }
     let .Some(a) = state.assignment.clone() else { return .OutOfOrder }
     if !matches(a, c) { return .WrongClaim }
     if now >= a.cutoff { return .Expired }

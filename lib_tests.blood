@@ -381,160 +381,47 @@ test "changed report evidence conflicts under a saved ID" {
     assert conflict.report == .Some(r) && conflict.action == .None
 }
 
-// Caller records before delivery of the pending action.
-@derive(Eq)
-priv struct Records {
-    request: Request
-    phase: Phase
-    assignment: Option<Assignment>
+priv struct DispatchedFixture {
+    state: State
     history: Vec<Receipt>
+    timed: Vec<TimedReceipt>
     pending: Vec<Action>
-}
-
-priv fn lose_reply() -> Records {
-    let creation = event("start", .Create(facts(false)))
-    let first = decide(begin(creation.request), creation, 0, .None)
-    let ready = event("secure", .Ready(facts(true)))
-    let second = decide(first.state, ready, 1, .None)
-    assert first.mode == .Fresh && first.action == .None
-    assert second.mode == .Fresh && second.action == .CommitPlan
-    Records {
-        request: second.state.request.clone(), phase: second.state.phase, assignment: second.state.assignment.clone(),
-        history: [
-            Receipt { event: creation, decision: first.decision },
-            Receipt { event: ready, decision: second.decision },
-        ],
-        pending: [second.action],
-    }
-}
-
-// The caller knows which checkpoint to expect independently of the supplied records.
-priv fn restore_mix(saved: Option<Records>, after_dispatch: bool) -> Option<State> {
-    let .Some(rows) = saved else { return .None }
-    if rows.request != request() || rows.phase != .Confirmed { return .None }
-    let expected: Vec<Receipt> = [
-        Receipt { event: event("start", .Create(facts(false))), decision: .Pending },
-        Receipt { event: event("secure", .Ready(facts(true))), decision: .Confirmed },
-    ]
-    if after_dispatch {
-        expected.push(Receipt { event: event("offer", offer(10)), decision: .Offered })
-        expected.push(Receipt { event: event("claim", .ClaimOffer(claim(1))), decision: .Claimed })
-        expected.push(Receipt { event: event("send", .Dispatch(claim(1))), decision: .Dispatched })
-        if rows.assignment != .Some(expected_dispatch()) || rows.pending != [Action.Send] { return .None }
-    } else {
-        if rows.assignment.is_some() || rows.pending != [Action.CommitPlan] { return .None }
-    }
-    if rows.history != expected { return .None }
-    .Some(State {
-        request: rows.request.clone(), phase: rows.phase,
-        assignment: rows.assignment.clone(), outcome: .None, superseded_by: .None,
-    })
-}
-
-priv fn replay_handoff(rows: Records, after_dispatch: bool, expected_action: Action) -> State {
-    let .Some(current) = restore_mix(.Some(rows.clone()), after_dispatch) else {
-        assert false
-        return begin(request())
-    }
-    assert status(current, request()) == .Some(Phase.Confirmed)
-    let pending = rows.pending.clone()
-    for receipt in rows.history {
-        let replay = decide(current, receipt.event, 30, .Some(receipt.clone()))
-        assert replay.mode == .Replay && replay.decision == receipt.decision
-        assert replay.state == current && replay.action == .None
-        if replay.action != .None { pending.push(replay.action) }
-    }
-    assert pending == [expected_action]
-    current
-}
-
-test "caller handoff keeps one pending action after a lost reply" {
-    let rows = lose_reply()
-    let current = replay_handoff(rows, false, .CommitPlan)
-    let changed = rows.history[1].event.clone()
-    changed.command = .Ready(facts(false))
-    let conflict = decide(current, changed, 30, rows.history.get_cloned(1))
-    assert conflict.mode == .Conflict && conflict.action == .None && conflict.state == current
-}
-
-test "caller handoff refuses missing or inconsistent records" {
-    assert restore_mix(.None, false).is_none()
-    let saved = lose_reply()
-    let bad = saved.clone()
-    bad.pending.clear()
-    assert restore_mix(.Some(bad), false).is_none()
-    bad = saved.clone()
-    bad.phase = .Pending
-    assert restore_mix(.Some(bad), false).is_none()
-    bad = saved.clone()
-    bad.request.binding = "mix/1:right@tone,left@tone"
-    bad.history[0].event.request = bad.request.clone()
-    bad.history[1].event.request = bad.request.clone()
-    assert restore_mix(.Some(bad), false).is_none()
-    for i in 0..2 {
-        bad = saved.clone()
-        bad.history = [saved.history[i].clone()]
-        assert restore_mix(.Some(bad), false).is_none()
-        bad = saved.clone()
-        bad.history[i].event.authorized = false
-        assert restore_mix(.Some(bad), false).is_none()
-        bad = saved.clone()
-        bad.history[i].decision = .Expired
-        assert restore_mix(.Some(bad), false).is_none()
-    }
-    assert restore_mix(.Some(saved), false).is_some()
 }
 
 priv fn expected_dispatch() -> Assignment {
     Assignment { worker: "speaker", number: 1, cutoff: 10, stage: .Dispatched }
 }
 
-priv fn lose_dispatch_reply() -> Records {
-    let rows = lose_reply()
-    let .Some(current) = restore_mix(.Some(rows.clone()), false) else {
-        assert false
-        return rows
-    }
-    // The caller has completed CommitPlan before making the offer.
-    rows.pending.clear()
-    let events = [
-        event("offer", offer(10)),
-        event("claim", .ClaimOffer(claim(1))),
-        event("send", .Dispatch(claim(1))),
+priv fn dispatched_work() -> DispatchedFixture {
+    let current = begin(request())
+    let history: Vec<Receipt> = []
+    let timed: Vec<TimedReceipt> = []
+    let pending: Vec<Action> = []
+    let steps: Vec<(u64, Event)> = [
+        (0, event("start", .Create(facts(false)))),
+        (1, event("secure", .Ready(facts(true)))),
+        (8, event("offer", offer(10))),
+        (8, event("claim", .ClaimOffer(claim(1)))),
+        (8, event("send", .Dispatch(claim(1)))),
     ]
-    for e in events {
-        let step = decide(current, e, 8, .None)
+    for entry in steps {
+        let tick = entry.0
+        let e = entry.1
+        let step = decide(current, e, tick, .None)
         assert step.mode == .Fresh
-        if e.command is .Dispatch(_) {
-            assert step.decision == .Dispatched && step.action == .Send
-        } else {
-            assert step.action == .None
-        }
-        rows.history.push(Receipt { event: e.clone(), decision: step.decision })
-        if step.action != .None { rows.pending.push(step.action) }
-        current = step.state.clone()
+        let row = Receipt { event: e.clone(), decision: step.decision }
+        history.push(row.clone())
+        timed.push(TimedReceipt { tick, receipt: row })
+        if step.action == .Send { pending.push(step.action) }
+        current = step.state
     }
-    rows.phase = current.phase
-    rows.assignment = current.assignment.clone()
-    rows
-}
-
-test "caller handoff keeps one Send after a lost dispatch reply" {
-    let current = replay_handoff(lose_dispatch_reply(), true, .Send)
-    assert current.assignment == .Some(expected_dispatch())
-}
-
-priv fn reopen_dispatch(saved: Records) -> State {
-    let .Some(current) = restore_mix(.Some(saved.clone()), true) else {
-        assert false
-        return begin(request())
-    }
-    current
+    assert current.assignment == .Some(expected_dispatch()) && pending == [Action.Send]
+    DispatchedFixture { state: current, history, timed, pending }
 }
 
 test "report match separates jobs even when dispatch ID and claimant coincide" {
-    let saved = lose_dispatch_reply()
-    let current = reopen_dispatch(saved)
+    let saved = dispatched_work()
+    let current = saved.state.clone()
     let incoming = Report { claimant: claim(1), ..report() }
     let original = request()
     let other = Request { binding: "mix/1:bell@noon", ..request() }
@@ -559,8 +446,8 @@ test "report match separates jobs even when dispatch ID and claimant coincide" {
 }
 
 test "report match survives expiry and leaves verification and duplicates to Finish" {
-    let saved = lose_dispatch_reply()
-    let current = reopen_dispatch(saved)
+    let saved = dispatched_work()
+    let current = saved.state.clone()
     let incoming = Report { claimant: claim(1), ..report() }
     let uncertain = Report { verified: false, ..incoming.clone() }
     assert match_report(current, request(), "send", uncertain, saved.history) == .Current
@@ -580,8 +467,8 @@ test "report match survives expiry and leaves verification and duplicates to Fin
 }
 
 test "report match retains the original dispatch after closure or safe replacement" {
-    let saved = lose_dispatch_reply()
-    let current = reopen_dispatch(saved)
+    let saved = dispatched_work()
+    let current = saved.state.clone()
     let incoming = Report { claimant: claim(1), ..report() }
     for change in [Command.Cancel, Command.Supersede { replacement_key: "studio/solo" }, offer(20)] {
         let e = event("change", change)
@@ -603,8 +490,8 @@ test "report match retains the original dispatch after closure or safe replaceme
 }
 
 test "report match requires one successful authorized Dispatch for the exact claimant" {
-    let saved = lose_dispatch_reply()
-    let current = reopen_dispatch(saved)
+    let saved = dispatched_work()
+    let current = saved.state.clone()
     let before = current.clone()
     let incoming = Report { claimant: claim(1), ..report() }
     assert match_report(current, request(), incoming.id, incoming, saved.history) == .Unknown
@@ -632,8 +519,8 @@ test "report match requires one successful authorized Dispatch for the exact cla
 }
 
 test "pending send checks current permission and time without changing replay" {
-    let saved = lose_dispatch_reply()
-    let current = reopen_dispatch(saved)
+    let saved = dispatched_work()
+    let current = saved.state.clone()
     let receipt = saved.history[4]
     let before = current.clone()
     assert send_eligibility(current, receipt, 9, true) == .Eligible
@@ -647,16 +534,16 @@ test "pending send checks current permission and time without changing replay" {
 }
 
 test "pending send respects the work cutoff independently of the assignment" {
-    let saved = lose_dispatch_reply()
-    let current = reopen_dispatch(saved)
+    let saved = dispatched_work()
+    let current = saved.state.clone()
     // Offers normally cap the assignment at the work cutoff. Isolate the work check.
     current.assignment = .Some(Assignment { cutoff: 21, ..expected_dispatch() })
     assert send_eligibility(current, saved.history[4], 20, true) == .Expired
 }
 
 test "pending send requires successful dispatch evidence for this request" {
-    let saved = lose_dispatch_reply()
-    let current = reopen_dispatch(saved)
+    let saved = dispatched_work()
+    let current = saved.state.clone()
     let receipt = saved.history[4]
     let changed = receipt.clone()
     changed.event.request.binding = "mix/2:solo"
@@ -687,8 +574,8 @@ test "pending send requires open work and the current dispatched worker" {
 }
 
 test "caller sends only the current assignment after replacement" {
-    let saved = lose_dispatch_reply()
-    let original = reopen_dispatch(saved)
+    let saved = dispatched_work()
+    let original = saved.state.clone()
     let receipt = saved.history[4]
     assert saved.pending == [Action.Send] && receipt.decision == .Dispatched
     assert send_eligibility(original, receipt, 8, true) == .Eligible
@@ -710,39 +597,6 @@ test "caller sends only the current assignment after replacement" {
     assert replay.mode == .Replay && replay.decision == receipt.decision
     assert replay.state == current.state && replay.action == .None
     assert saved.history[4] == Receipt { event: event("send", .Dispatch(claim(1))), decision: .Dispatched }
-}
-
-test "caller handoff rejects incomplete dispatch records" {
-    assert restore_mix(.Some(lose_reply()), true).is_none()
-    let saved = lose_dispatch_reply()
-    let bad = saved.clone()
-    bad.assignment = .None
-    assert restore_mix(.Some(bad), true).is_none()
-    bad = saved.clone()
-    bad.pending.clear()
-    assert restore_mix(.Some(bad), true).is_none()
-    bad = saved.clone()
-    bad.pending.push(.Send)
-    assert restore_mix(.Some(bad), true).is_none()
-    bad = saved.clone()
-    bad.history = saved.history.slice(0, 4)
-    assert restore_mix(.Some(bad), true).is_none()
-    for i in 2..5 {
-        bad = saved.clone()
-        bad.history[i].decision = .Expired
-        assert restore_mix(.Some(bad), true).is_none()
-    }
-    for i in 0..4 {
-        let a = expected_dispatch()
-        if i == 0 { a.worker = "monitor" }
-        if i == 1 { a.number = 2 }
-        if i == 2 { a.cutoff = 11 }
-        if i == 3 { a.stage = .Claimed }
-        bad = saved.clone()
-        bad.assignment = .Some(a)
-        assert restore_mix(.Some(bad), true).is_none()
-    }
-    assert restore_mix(.Some(saved), true).is_some()
 }
 
 @derive(Eq)
@@ -834,26 +688,19 @@ test "history agreement checks decisions even when refusals leave no trace in st
     assert state == begin(work) && history == [refusal, late]
 }
 
-priv fn dispatch_ticks(rows: Records) -> Vec<TimedReceipt> {
-    let history = [TimedReceipt { tick: 8, receipt: r.clone() } for r in rows.history]
-    history[0].tick = 0
-    history[1].tick = 1
-    history
-}
-
 test "history agreement follows commit order and compares the whole saved state" {
-    let rows = lose_dispatch_reply()
-    let current = reopen_dispatch(rows)
-    let history = dispatch_ticks(rows)
-    assert history_agrees(rows.request, current, history)
+    let rows = dispatched_work()
+    let current = rows.state.clone()
+    let history = rows.timed.clone()
+    assert history_agrees(current.request, current, history)
     let changed = current.clone()
     changed.superseded_by = .Some("another-loop")
-    assert !history_agrees(rows.request, changed, history)
+    assert !history_agrees(current.request, changed, history)
     let before = history.clone()
     history[3] = before[4].clone()
     history[4] = before[3].clone()
-    assert !history_agrees(rows.request, current, history)
-    assert current == reopen_dispatch(rows)
+    assert !history_agrees(current.request, current, history)
+    assert current == dispatched_work().state
 }
 
 priv fn timed(tick: u64, e: Event, decision: Decision) -> TimedReceipt {
@@ -861,19 +708,19 @@ priv fn timed(tick: u64, e: Event, decision: Decision) -> TimedReceipt {
 }
 
 priv fn finish_in_order(first: Event, second: Event, other: Event) -> State {
-    let rows = lose_dispatch_reply()
-    let done = decide(reopen_dispatch(rows), first, 9, .None)
+    let rows = dispatched_work()
+    let done = decide(rows.state, first, 9, .None)
     assert done.decision == .Accepted
     let duplicate = decide(done.state, second, 10, .None)
     assert duplicate.decision == .Duplicate && duplicate.state == done.state
-    let history = dispatch_ticks(rows)
+    let history = rows.timed.clone()
     history.push(timed(9, first, done.decision))
     history.push(timed(10, second, duplicate.decision))
-    assert accepted_finish_id(rows.request, duplicate.state, history) == .Some(first.id.clone())
+    assert accepted_finish_id(rows.state.request, duplicate.state, history) == .Some(first.id.clone())
     let review = decide(duplicate.state, other, 11, .None)
     assert review.decision == .Review && review.state == done.state
     history.push(timed(11, other, review.decision))
-    assert accepted_finish_id(rows.request, review.state, history) == .Some(first.id.clone())
+    assert accepted_finish_id(rows.state.request, review.state, history) == .Some(first.id.clone())
     review.state
 }
 
@@ -887,42 +734,80 @@ test "accepted finish ID follows the decision when two reports give the same out
 }
 
 test "accepted finish ID requires consistent history for the original request" {
-    let rows = lose_dispatch_reply()
-    let sent = reopen_dispatch(rows)
-    let history = dispatch_ticks(rows)
-    assert history_agrees(rows.request, sent, history)
-    assert accepted_finish_id(rows.request, sent, history).is_none()
+    let rows = dispatched_work()
+    let sent = rows.state.clone()
+    let history = rows.timed.clone()
+    assert history_agrees(sent.request, sent, history)
+    assert accepted_finish_id(sent.request, sent, history).is_none()
     let result = Report { claimant: claim(1), ..report() }
     let first = event("amber", .Finish(result.clone()))
     let second = event("blue", .Finish(result))
     let saved = decide(sent, first, 9, .None).state
     let missing = history.clone()
     missing.push(timed(10, second, .Duplicate))
-    assert accepted_finish_id(rows.request, saved, missing).is_none()
+    assert accepted_finish_id(sent.request, saved, missing).is_none()
     history.push(timed(9, first, .Accepted))
     let changed = Request { binding: "mix/2", ..request() }
     assert accepted_finish_id(changed, saved, history).is_none()
-    assert accepted_finish_id(rows.request, sent, history).is_none()
+    assert accepted_finish_id(sent.request, sent, history).is_none()
     history.push(timed(10, second, .Accepted))
     let before = history.clone()
-    assert accepted_finish_id(rows.request, saved, history).is_none()
+    assert accepted_finish_id(sent.request, saved, history).is_none()
     assert history == before && saved == decide(sent, first, 9, .None).state
 }
 
 test "accepted finish ID survives supersession as a historical failure" {
-    let rows = lose_dispatch_reply()
+    let rows = dispatched_work()
     let failure = Report { claimant: claim(1), outcome: .Failure("muted-track"), ..report() }
     let finish = event("silent", .Finish(failure))
-    let done = decide(reopen_dispatch(rows), finish, 21, .None)
-    let history = dispatch_ticks(rows)
+    let done = decide(rows.state, finish, 21, .None)
+    let history = rows.timed.clone()
     history.push(timed(21, finish, .Accepted))
-    assert accepted_finish_id(rows.request, done.state, history) == .Some("silent")
+    assert accepted_finish_id(rows.state.request, done.state, history) == .Some("silent")
     let revision = event("edit", .Supersede { replacement_key: "studio/coda" })
     let revised = decide(done.state, revision, 22, .None)
     history.push(timed(22, revision, .Superseded))
     assert revised.state.superseded_by == .Some("studio/coda")
     assert revised.state.outcome == .Some(Outcome.Failure("muted-track"))
-    assert accepted_finish_id(rows.request, revised.state, history) == .Some("silent")
+    assert accepted_finish_id(rows.state.request, revised.state, history) == .Some("silent")
+}
+
+// Saved locally before reconnecting. The old mix is already excluded.
+priv struct OfflineRevision { original: Request, replacement: Request, notice: Event }
+
+// Only evidence received from the original coordinator. Pair its current
+// state with the exact acknowledgment or the receipts from a trusted lookup.
+@derive(Eq)
+priv struct NoticeEvidence { original: State, receipts: Vec<Receipt> }
+
+@derive(Copy, Eq)
+priv enum RevisionStatus {
+    ReconcileOriginal
+    CheckReplacement
+    AwaitConfirmation
+    ReplacementConfirmed
+    Review
+}
+
+priv fn inspect_revision(edit: OfflineRevision, received: Option<NoticeEvidence>,
+    replacement: Option<State>) -> RevisionStatus {
+    let .Supersede { replacement_key } = edit.notice.command else { return .Review }
+    if edit.notice.request != edit.original || !edit.notice.authorized ||
+        replacement_key != edit.replacement.key { return .Review }
+    let .Some(reply) = received else { return .ReconcileOriginal }
+    match lookup_event(reply.original, edit.notice, reply.receipts) {
+        .Unknown => return .ReconcileOriginal,
+        .Recorded(.Superseded) => {},
+        _ => return .Review,
+    }
+    if reply.original.superseded_by != .Some(replacement_key.clone()) { return .Review }
+    let .Some(current) = replacement else { return .CheckReplacement }
+    if current.superseded_by.is_some() { return .Review }
+    match status(current, edit.replacement) {
+        .Some(.Pending) => .AwaitConfirmation,
+        .Some(.Confirmed) => .ReplacementConfirmed,
+        _ => .Review,
+    }
 }
 
 priv fn reverse_mix() -> OfflineRevision {
@@ -946,12 +831,12 @@ priv fn pending_mix(work: Request) -> State {
 }
 
 test "offline revision needs the original reply even with a pending replacement" {
-    let rows = lose_dispatch_reply()
+    let rows = dispatched_work()
     // The caller delivered the original Send before the mix arrived.
     let finish = event("blend", .Finish(Report { claimant: claim(1), ..report() }))
-    let done = decide(reopen_dispatch(rows), finish, 9, .None)
+    let done = decide(rows.state, finish, 9, .None)
     assert done.decision == .Accepted && done.action == .SaveOutcome
-    let history = dispatch_ticks(rows)
+    let history = rows.timed.clone()
     history.push(timed(9, finish, done.decision))
 
     // The editor swapped the clips offline before collecting the first mix.

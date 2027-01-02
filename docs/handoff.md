@@ -17,11 +17,12 @@ receives the temporary paths and an independent statement of inventory
 completeness. It opens both examples and writes one recovery summary
 without altering either saved export.
 
-The pure [checkpoint rules](../handoff_trial.blood) validate one
-confirmation with a non-zero cutoff before any assignment or outcome, while
-file and process I/O stay in
+The unified private checkpoint rules, `MemFs` file refusal checks and
+fresh-process I/O all live in
 [handoff_trial_tests.blood](../handoff_trial_tests.blood) outside the
-library build. At tick 20 a repeated submission reads
+library build. Both checkpoints check inventory completeness, a non-zero
+cutoff, matching request, saved history via `history_agrees` and
+independent pending action evidence. At tick 20 a repeated submission reads
 Confirmed. Retrying Create by ID returns Pending. Retrying Ready returns
 Confirmed. An altered payload under a saved ID returns Conflict. Neither
 retry nor refusal changes the state, mutates the saved export or repeats

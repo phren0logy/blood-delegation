@@ -1,10 +1,36 @@
 namespace delegation
 
-// None means wait for evidence. Unreadable or partial exports never establish absence.
-priv fn open_confirmation(request: Request, inventory_complete: bool, path: str) -> Option<Reopened> needs { std.sys.Fs } {
-    if !inventory_complete || path.is_empty() { return .None }
-    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return .None }
-    reopen_confirmation(request, inventory_complete, text)
+// Unified private checkpoint schema for handoff examples. Both confirmation and
+// pending dispatch validate saved history through history_agrees and require
+// independent evidence of inventory completeness and pending actions.
+@derive(std.Json)
+priv struct SavedRow { id: str, tick: u64, command: str, decision: str }
+
+@derive(std.Json)
+priv struct SavedAssignment { worker: str, number: u64, cutoff: u64, stage: str }
+
+@derive(std.Json)
+priv struct SavedExport {
+    key: str
+    binding: str
+    cutoff: u64
+    phase: str
+    assignment: Option<SavedAssignment>
+    history: Vec<SavedRow>
+    pending: Vec<str>
+}
+
+@derive(Eq)
+priv struct Reopened {
+    current: State
+    history: Vec<Receipt>
+    pending: Vec<str>
+}
+
+priv struct PendingDispatch {
+    current: State
+    history: Vec<Receipt>
+    receipt: Receipt
 }
 
 priv fn sample_work() -> Request {
@@ -25,22 +51,156 @@ priv fn sample_events(work: Request) -> (Event, Event) {
     (start, ready)
 }
 
-priv fn saved_confirmation_json(work: Request, start: Event, ready: Event) -> str {
-    let waiting = sample_waiting()
-    let held = sample_held()
-    let saved = Confirmation {
-        key: work.key.clone(), binding: work.binding.clone(), cutoff: work.cutoff, phase: "Confirmed",
-        create: SavedInput {
-            id: start.id.clone(), authorized: start.authorized, verified: waiting.verified,
-            held: waiting.held, plan_ready: waiting.plan_ready, decision: "Pending",
-        },
-        ready: SavedInput {
-            id: ready.id.clone(), authorized: ready.authorized, verified: held.verified,
-            held: held.held, plan_ready: held.plan_ready, decision: "Confirmed",
-        },
+priv fn sample_dispatch() -> Event {
+    Event {
+        id: "launch", request: sample_work(), authorized: true,
+        command: .Dispatch(Claim { number: 1, worker: "glider" }),
+    }
+}
+
+priv fn decode_history(work: Request, rows: [SavedRow]) -> Option<Vec<TimedReceipt>> {
+    let history: Vec<TimedReceipt> = []
+    let claimant = Claim { number: 1, worker: "glider" }
+    for row in rows {
+        if row.id.is_empty() { return .None }
+        let command: Command = match row.command {
+            "CreateWaiting" => .Create(sample_waiting()),
+            "CreateHeld" => .Create(sample_held()),
+            "ReadyHeld" => .Ready(sample_held()),
+            "Offer" => .Offer { worker: claimant.worker.clone(), cutoff: 10, overlap_safe: false },
+            "ClaimOffer" => .ClaimOffer(claimant.clone()),
+            "Dispatch" => .Dispatch(claimant.clone()),
+            _ => return .None,
+        }
+        let decision: Decision = match row.decision {
+            "Pending" => .Pending,
+            "Confirmed" => .Confirmed,
+            "Offered" => .Offered,
+            "Claimed" => .Claimed,
+            "Dispatched" => .Dispatched,
+            _ => return .None,
+        }
+        let event = Event { id: row.id.clone(), request: work.clone(), authorized: true, command }
+        history.push(TimedReceipt { tick: row.tick, receipt: Receipt { event, decision } })
+    }
+    .Some(history)
+}
+
+// None means wait for evidence. This caller never establishes absence.
+priv fn reopen_saved(request: Request, inventory_complete: bool, text: str,
+    expect_dispatch: bool, expected_pending: [str]) -> Option<Reopened> {
+    if !inventory_complete { return .None }
+    let .Some(saved) = (try std.json.decode<SavedExport>(text)).ok() else { return .None }
+    let work = Request { key: saved.key.clone(), binding: saved.binding.clone(), cutoff: saved.cutoff }
+    if work.key.is_empty() || work.binding.is_empty() || work.cutoff == 0 || work != request {
+        return .None
+    }
+    if saved.phase != "Confirmed" || saved.pending != expected_pending { return .None }
+    let assignment: Option<Assignment> = if expect_dispatch {
+        let .Some(a) = saved.assignment else { return .None }
+        if a.stage != "Dispatched" { return .None }
+        .Some(Assignment { worker: a.worker.clone(), number: a.number, cutoff: a.cutoff, stage: .Dispatched })
+    } else {
+        if saved.assignment.is_some() { return .None }
+        .None
+    }
+    let current = State {
+        request: work.clone(), phase: .Confirmed, assignment, outcome: .None, superseded_by: .None,
+    }
+    let .Some(timed) = decode_history(work, saved.history) else { return .None }
+    if !history_agrees(request, current, timed) { return .None }
+    .Some(Reopened {
+        current,
+        history: [row.receipt.clone() for row in timed],
+        pending: saved.pending,
+    })
+}
+
+priv fn reopen_confirmation(request: Request, inventory_complete: bool, text: str) -> Option<Reopened> {
+    reopen_saved(request, inventory_complete, text, false, ["CommitPlan"])
+}
+
+// None means wait for evidence. Unreadable or partial exports never establish absence.
+priv fn open_confirmation(request: Request, inventory_complete: bool, path: str) -> Option<Reopened> needs { std.sys.Fs } {
+    if !inventory_complete || path.is_empty() { return .None }
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return .None }
+    reopen_confirmation(request, inventory_complete, text)
+}
+
+// This checkpoint supports retries only. A missing receipt cannot authorize a fresh event.
+priv fn retry_saved(rows: Reopened, event: Event, now: u64) -> Option<Step> {
+    for receipt in rows.history {
+        if receipt.event.id == event.id {
+            return .Some(decide(rows.current, event, now, .Some(receipt.clone())))
+        }
+    }
+    .None
+}
+
+// This checkpoint requires independent evidence of one outstanding Send.
+// A successful history check alone cannot supply it.
+priv fn reopen_pending_dispatch(dispatch: Event, inventory_complete: bool, text: str) -> Option<PendingDispatch> {
+    let .Some(rows) = reopen_saved(dispatch.request, inventory_complete, text, true, [dispatch.id.clone()]) else {
+        return .None
+    }
+    for receipt in rows.history {
+        if receipt.event == dispatch && receipt.decision == .Dispatched {
+            return .Some(PendingDispatch {
+                current: rows.current, history: rows.history.clone(), receipt: receipt.clone(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn saved_confirmation(work: Request, start: Event, ready: Event) -> SavedExport {
+    SavedExport {
+        key: work.key.clone(), binding: work.binding.clone(), cutoff: work.cutoff,
+        phase: "Confirmed", assignment: .None,
+        history: [
+            SavedRow { id: start.id.clone(), tick: 1, command: "CreateWaiting", decision: "Pending" },
+            SavedRow { id: ready.id.clone(), tick: 2, command: "ReadyHeld", decision: "Confirmed" },
+        ],
         pending: ["CommitPlan"],
     }
-    std.json.encode(saved)
+}
+
+priv fn saved_dispatch() -> SavedExport {
+    let work = sample_work()
+    let saved = SavedExport {
+        key: work.key.clone(), binding: work.binding.clone(), cutoff: work.cutoff,
+        phase: "Confirmed",
+        assignment: .Some(SavedAssignment { worker: "glider", number: 1, cutoff: 10, stage: "Dispatched" }),
+        history: [
+            SavedRow { id: "fold", tick: 1, command: "CreateHeld", decision: "Confirmed" },
+            SavedRow { id: "invite", tick: 2, command: "Offer", decision: "Offered" },
+            SavedRow { id: "take", tick: 6, command: "ClaimOffer", decision: "Claimed" },
+            SavedRow { id: "launch", tick: 8, command: "Dispatch", decision: "Dispatched" },
+        ],
+        pending: [],
+    }
+    let .Some(history) = decode_history(work, saved.history) else {
+        assert false
+        return saved
+    }
+    let current = begin(work)
+    for row in history {
+        let step = decide(current, row.receipt.event, row.tick, .None)
+        assert step.mode == .Fresh && step.decision == row.receipt.decision
+        if step.action == .CommitPlan {
+            // This caller completes the plan before offering the work.
+            assert step.decision == .Confirmed
+        } else if step.action == .Send {
+            assert row.receipt.event == sample_dispatch()
+            saved.pending.push(row.receipt.event.id.clone())
+        } else {
+            assert step.action == .None
+        }
+        current = step.state.clone()
+    }
+    assert current.phase == .Confirmed && saved.pending == ["launch"]
+    assert current.assignment == .Some(Assignment { worker: "glider", number: 1, cutoff: 10, stage: .Dispatched })
+    saved
 }
 
 priv fn phase_tag(phase: Option<Phase>) -> str {
@@ -67,15 +227,15 @@ priv fn step_tag(step: Step) -> str {
     "$mode/$decision/$action"
 }
 
-priv fn pending_tag(pending: Vec<Action>) -> str {
-    if pending == [Action.CommitPlan] { "CommitPlan" } else { "Other" }
+priv fn pending_tag(pending: Vec<str>) -> str {
+    if pending == ["CommitPlan"] { "CommitPlan" } else { "Other" }
 }
 
 priv fn assert_recovered_decisions(rows: Reopened, work: Request, start: Event, ready: Event) -> str {
     let before = rows.clone()
     let current_phase = status(rows.current, work)
     assert current_phase == .Some(Phase.Confirmed)
-    assert rows.history.len() == 2 && rows.pending == [Action.CommitPlan]
+    assert rows.history.len() == 2 && rows.pending == ["CommitPlan"]
 
     let .Some(replay) = retry_saved(rows, start, 20) else {
         assert false
@@ -105,6 +265,47 @@ priv fn assert_recovered_decisions(rows: Reopened, work: Request, start: Event, 
     assert retry_saved(rows, unknown, 20).is_none()
     assert rows == before
     "${rows.current.request.key}:${phase_tag(current_phase)}:${step_tag(replay)}:${step_tag(again)}:${pending_tag(rows.pending)}"
+}
+
+priv fn assert_pending_dispatch(text: str, complete: bool) -> str {
+    let dispatch = sample_dispatch()
+    let .Some(rows) = reopen_pending_dispatch(dispatch, complete, text) else {
+        assert false
+        return ""
+    }
+    assert status(rows.current, dispatch.request) == .Some(Phase.Confirmed)
+    assert send_eligibility(rows.current, rows.receipt, 9, true) == .Eligible
+    assert send_eligibility(rows.current, rows.receipt, 9, false) == .PermissionDenied
+    assert send_eligibility(rows.current, rows.receipt, 10, true) == .Expired
+    for receipt in rows.history {
+        let replay = decide(rows.current, receipt.event, 20, .Some(receipt.clone()))
+        assert replay.mode == .Replay && replay.decision == receipt.decision
+        assert replay.state == rows.current && replay.action == .None
+    }
+    let replay = decide(rows.current, dispatch, 10, .Some(rows.receipt.clone()))
+    assert replay.mode == .Replay && replay.decision == .Dispatched
+    assert replay.state == rows.current && replay.action == .None
+    step_tag(replay)
+}
+
+priv fn rejected_exports(saved: SavedExport) -> Vec<str> fails { std.NotFound } {
+    let missing = saved.clone()
+    let _ = missing.history.remove(2)?
+    let late = saved.clone()
+    late.history[2].tick = 10
+    let duplicate = saved.clone()
+    duplicate.history[2].id = "fold"
+    let different = saved.clone()
+    different.assignment = .Some(SavedAssignment { worker: "glider", number: 1, cutoff: 11, stage: "Dispatched" })
+    let absent = saved.clone()
+    absent.pending.clear()
+    let unrelated = saved.clone()
+    unrelated.pending = ["take"]
+    let repeated = saved.clone()
+    repeated.pending.push("launch")
+
+    let invalid = [missing, late, duplicate, different, absent, unrelated, repeated]
+    [std.json.encode(row) for row in invalid]
 }
 
 priv fn handoff_child_env(export_path: str, dispatch_path: str, proof_path: str) -> Vec<str> needs { std.sys.Env } {
@@ -138,19 +339,28 @@ test "second caller separates current status from the lost reply" {
     assert next.state.phase == .Confirmed
 
     // Only the portable record survives the lost reply.
-    let text = saved_confirmation_json(work, start, ready)
+    let saved = saved_confirmation(work, start, ready)
+    let text = std.json.encode(saved)
     assert reopen_confirmation(work, false, text).is_none()
     assert reopen_confirmation(work, true, "").is_none()
     let zero_cutoff = Request { cutoff: 0, ..work.clone() }
     let (zero_start, zero_ready) = sample_events(zero_cutoff)
-    let zero_text = saved_confirmation_json(zero_cutoff, zero_start, zero_ready)
-    assert reopen_confirmation(zero_cutoff, true, zero_text).is_none()
+    assert reopen_confirmation(zero_cutoff, true, std.json.encode(saved_confirmation(zero_cutoff, zero_start, zero_ready))).is_none()
+    let no_pending = saved.clone()
+    no_pending.pending.clear()
+    assert reopen_confirmation(work, true, std.json.encode(no_pending)).is_none()
+    let wrong_phase = saved.clone()
+    wrong_phase.phase = "Pending"
+    assert reopen_confirmation(work, true, std.json.encode(wrong_phase)).is_none()
+    let partial_history = saved.clone()
+    partial_history.history = [saved.history[0].clone()]
+    assert reopen_confirmation(work, true, std.json.encode(partial_history)).is_none()
 
     let .Some(rows) = reopen_confirmation(work, true, text) else {
         assert false
         return
     }
-    assert rows.current == next.state && rows.pending == [next.action]
+    assert rows.current == next.state && rows.pending == ["CommitPlan"]
     assert assert_recovered_decisions(rows, work, start, ready) == "kite:Confirmed:Replay/Pending/None:Replay/Confirmed/None:CommitPlan"
 }
 
@@ -161,7 +371,7 @@ test "saved export refuses incomplete inventory or unreadable input" {
         let first = decide(begin(work), start, 1, .None)
         let next = decide(first.state, ready, 2, .None)
         assert first.decision == .Pending && next.decision == .Confirmed
-        let exported = saved_confirmation_json(work, start, ready)
+        let exported = std.json.encode(saved_confirmation(work, start, ready))
         let partial: view str = exported[0..24]
 
         std.sys.write_text("confirmation.json", exported)?
@@ -184,9 +394,28 @@ test "saved export refuses incomplete inventory or unreadable input" {
             assert false
             return
         }
-        assert rows.current == next.state && rows.pending == [Action.CommitPlan]
+        assert rows.current == next.state && rows.pending == ["CommitPlan"]
         assert assert_recovered_decisions(rows, work, start, ready) == "kite:Confirmed:Replay/Pending/None:Replay/Confirmed/None:CommitPlan"
     }
+}
+
+test "history agreement cannot replace independent evidence for a pending dispatch" {
+    let saved = saved_dispatch()
+    let exported = std.json.encode(saved)
+    let dispatch = sample_dispatch()
+    assert assert_pending_dispatch(exported, true) == "Replay/Dispatched/None"
+    assert reopen_pending_dispatch(dispatch, false, exported).is_none()
+    let (start, ready) = sample_events(sample_work())
+    let confirmation_only = std.json.encode(saved_confirmation(sample_work(), start, ready))
+    assert reopen_pending_dispatch(dispatch, true, confirmation_only).is_none()
+    let changed = dispatch.clone()
+    changed.request.binding = "fold/2:azure"
+    assert reopen_pending_dispatch(changed, true, exported).is_none()
+    let rejected = rejected_exports(saved)?
+    for input in rejected {
+        assert reopen_pending_dispatch(dispatch, true, input).is_none()
+    }
+    assert std.json.encode(saved) == exported
 }
 
 test "fresh process opens saved export and recovers decisions" {
@@ -229,7 +458,7 @@ test "fresh process opens saved export and recovers decisions" {
         let proof_path = dir.join("recovered.txt")?
         let child_db = dir.join("db")?
 
-        let exported = saved_confirmation_json(work, start, ready)
+        let exported = std.json.encode(saved_confirmation(work, start, ready))
         std.sys.write_text(export_path, exported)?
         let saved = saved_dispatch()
         let dispatch_text = std.json.encode(saved)
@@ -261,101 +490,4 @@ test "fresh process opens saved export and recovers decisions" {
             assert std.sys.Fs.read_text("$dispatch_path.$i")? == rejected[i]
         }
     }
-}
-
-priv fn sample_dispatch() -> Event {
-    Event {
-        id: "launch", request: sample_work(), authorized: true,
-        command: .Dispatch(Claim { number: 1, worker: "glider" }),
-    }
-}
-
-priv fn saved_dispatch() -> DispatchExport {
-    let work = sample_work()
-    let saved = DispatchExport {
-        key: work.key.clone(), binding: work.binding.clone(), cutoff: work.cutoff,
-        phase: "Confirmed", worker: "glider", number: 1, assignment_cutoff: 10, stage: "Dispatched",
-        history: [
-            DispatchRow { id: "fold", tick: 1, command: "Create", decision: "Confirmed" },
-            DispatchRow { id: "invite", tick: 2, command: "Offer", decision: "Offered" },
-            DispatchRow { id: "take", tick: 6, command: "ClaimOffer", decision: "Claimed" },
-            DispatchRow { id: "launch", tick: 8, command: "Dispatch", decision: "Dispatched" },
-        ],
-        pending_send_ids: [],
-    }
-    let .Some(history) = dispatch_history(work, saved.history) else {
-        assert false
-        return saved
-    }
-    let current = begin(work)
-    for row in history {
-        let step = decide(current, row.receipt.event, row.tick, .None)
-        assert step.mode == .Fresh && step.decision == row.receipt.decision
-        if step.action == .CommitPlan {
-            // This caller completes the plan before offering the work.
-            assert step.decision == .Confirmed
-        } else if step.action == .Send {
-            assert row.receipt.event == sample_dispatch()
-            saved.pending_send_ids.push(row.receipt.event.id.clone())
-        } else {
-            assert step.action == .None
-        }
-        current = step.state.clone()
-    }
-    assert current.phase == .Confirmed && saved.pending_send_ids == ["launch"]
-    assert current.assignment == .Some(Assignment {
-        worker: saved.worker.clone(), number: saved.number, cutoff: saved.assignment_cutoff, stage: .Dispatched,
-    })
-    saved
-}
-
-priv fn assert_pending_dispatch(text: str, complete: bool) -> str {
-    let dispatch = sample_dispatch()
-    let .Some(rows) = reopen_pending_dispatch(dispatch, complete, text) else {
-        assert false
-        return ""
-    }
-    assert send_eligibility(rows.current, rows.receipt, 9, true) == .Eligible
-    assert send_eligibility(rows.current, rows.receipt, 9, false) == .PermissionDenied
-    assert send_eligibility(rows.current, rows.receipt, 10, true) == .Expired
-    let replay = decide(rows.current, dispatch, 10, .Some(rows.receipt.clone()))
-    assert replay.mode == .Replay && replay.decision == .Dispatched
-    assert replay.state == rows.current && replay.action == .None
-    step_tag(replay)
-}
-
-test "history agreement cannot replace independent evidence for a pending dispatch" {
-    let saved = saved_dispatch()
-    let exported = std.json.encode(saved)
-    let dispatch = sample_dispatch()
-    assert assert_pending_dispatch(exported, true) == "Replay/Dispatched/None"
-    assert reopen_pending_dispatch(dispatch, false, exported).is_none()
-    let changed = dispatch.clone()
-    changed.request.binding = "fold/2:azure"
-    assert reopen_pending_dispatch(changed, true, exported).is_none()
-    let rejected = rejected_exports(saved)?
-    for input in rejected {
-        assert reopen_pending_dispatch(dispatch, true, input).is_none()
-    }
-    assert std.json.encode(saved) == exported
-}
-
-priv fn rejected_exports(saved: DispatchExport) -> Vec<str> fails { std.NotFound } {
-    let missing = saved.clone()
-    let _ = missing.history.remove(2)?
-    let late = saved.clone()
-    late.history[2].tick = 10
-    let duplicate = saved.clone()
-    duplicate.history[2].id = "fold"
-    let different = saved.clone()
-    different.assignment_cutoff = 11
-    let absent = saved.clone()
-    absent.pending_send_ids.clear()
-    let unrelated = saved.clone()
-    unrelated.pending_send_ids = ["take"]
-    let repeated = saved.clone()
-    repeated.pending_send_ids.push("launch")
-
-    let invalid = [missing, late, duplicate, different, absent, unrelated, repeated]
-    [std.json.encode(row) for row in invalid]
 }

@@ -172,27 +172,30 @@ confirmation, exact replay and competing delivery orders. Run `blood check`,
 
 ## Recovering a lost reply
 
-Run `blood test -k "caller handoff" --engine vm` for the two-clip example.
-The caller saves the confirmation but loses the reply before delivering
-`CommitPlan`. It rebuilds the state from the saved request and phase.
-At this point there has been no assignment or outcome.
+Run `blood test -k "second caller" --engine vm` for the confirmation
+recovery check and `blood test -k "history agreement" --engine vm` for the
+pending dispatch check in [handoff_trial_tests.blood](handoff_trial_tests.blood).
+Both checkpoints share one private export schema outside the library build,
+validate saved history with `history_agrees` and require independent
+evidence of inventory completeness and pending actions.
 
-The example expects two specific receipts and one outstanding action.
-It refuses a missing handoff, a changed binding or incomplete or inconsistent
-records. A repeated submission reads Confirmed. Replaying Create returns
-Pending and replaying Ready returns Confirmed, even after the cutoff.
-Neither replay adds an action. The original commitment remains pending.
+In the confirmation example, the caller saves a pending `Create` at tick 1,
+then saves `Ready`, the confirmed state and one outstanding `CommitPlan`
+at tick 2 before losing the reply. It refuses incomplete inventory, a zero
+cutoff, a changed binding, or missing or inconsistent records. At tick 20
+a repeated submission reads `Confirmed`. Replaying `Create` returns
+`Pending` and replaying `Ready` returns `Confirmed`, without adding an
+action. An altered payload under a saved ID returns `Conflict`.
 
-The dispatch example continues after the caller completes `CommitPlan`.
-Offer and ClaimOffer establish assignment 1 for `speaker` with cutoff 10.
-At tick 8 the caller saves the Dispatched decision and one pending `Send`,
-then loses the reply. Recovery requires all five receipts, the exact
-assignment in the Dispatched stage and the single outstanding action.
-The earlier confirmation alone cannot establish this checkpoint.
-
-At tick 30 the work still reads Confirmed. Each replay returns its saved
-decision without emitting another action. The pending `Send` remains on
-record, but its cutoff has passed and the caller must not send it.
+In the dispatch example, after completing `CommitPlan`, `Offer` and
+`ClaimOffer` establish assignment 1 for `glider` with cutoff 10. At tick 8
+the caller saves the `Dispatched` decision and one pending `Send` ID, then
+loses the reply. Recovery requires the full commit history, the exact
+`Dispatched` assignment and independent evidence of that single pending
+`Send`. The earlier confirmation alone cannot establish this checkpoint.
+Replaying saved receipts past the cutoff returns each recorded decision
+without emitting another action, while `send_eligibility` blocks delivery
+once the cutoff is reached or permission is withdrawn.
 
 ### Check the saved history
 
@@ -317,7 +320,7 @@ only as history.
 
 Check read access and authority over both jobs independently. For each job
 verify snapshot freshness, generation and completeness before trusting the
-records. The [read-only caller](revision_trial.blood) grants no permission
-to spend, release a hold or collect a result. It cannot prove remote work
-stopped. Run the [tests](lib_tests.blood) with
+records. The read-only caller in [lib_tests.blood](lib_tests.blood) grants
+no permission to spend, release a hold or collect a result. It cannot prove
+remote work stopped. Run the tests with
 `blood test -k "offline revision" --engine vm`.
